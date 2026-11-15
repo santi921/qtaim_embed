@@ -53,6 +53,13 @@ def main(argv=None):
              "with --ntasks-per-node, so an interactive node with one task needs 1",
     )
     parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Lightning checkpoint (e.g. last.ckpt) to resume fit from, restoring "
+             "optimizer, scheduler, epoch and callback (early stopping) state",
+    )
+    parser.add_argument(
         "--test_only",
         type=str,
         default=None,
@@ -208,7 +215,9 @@ def main(argv=None):
         logger_wb.experiment.finish()
         return None
 
-    trainer.fit(model, dm)
+    if args.resume:
+        logger.info("resuming fit from %s", args.resume)
+    trainer.fit(model, dm, ckpt_path=args.resume, weights_only=False)
 
     logger.info("Model fitted, testing")
     if use_lmdb:
