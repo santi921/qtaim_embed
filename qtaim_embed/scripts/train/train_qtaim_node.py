@@ -175,7 +175,15 @@ def main(argv=None):
         monitor="val_mae",
         mode="min",
         auto_insert_metric_name=True,
-        save_last=True,
+    )
+    # last.ckpt every epoch for --resume. save_last on the callback above only
+    # copies its top-k saves, so last.ckpt would lag at the best epoch and a
+    # resume would redo every epoch since. Listed after checkpoint_callback so
+    # best_ckpt_path() still returns the best val_mae checkpoint.
+    latest_callback = ModelCheckpoint(
+        dirpath=config["dataset"]["log_save_dir"],
+        filename="last",
+        enable_version_counter=False,
     )
 
     early_stopping_callback = EarlyStopping(
@@ -199,7 +207,10 @@ def main(argv=None):
     trainer = build_trainer(
         config,
         loggers=[logger_tb, logger_wb],
-        callbacks=[early_stopping_callback, lr_monitor, log_parameters, checkpoint_callback],
+        callbacks=[
+            early_stopping_callback, lr_monitor, log_parameters,
+            checkpoint_callback, latest_callback,
+        ],
         accelerator="gpu",
         default_root_dir=config["dataset"]["log_save_dir"],
     )
