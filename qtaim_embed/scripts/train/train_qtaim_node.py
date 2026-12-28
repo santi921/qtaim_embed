@@ -9,6 +9,7 @@ import pandas as pd
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s - %(name)s - %(message)s")
 logger = logging.getLogger(__name__)
+from pytorch_lightning import seed_everything
 from pytorch_lightning.loggers import TensorBoardLogger, WandbLogger
 from pytorch_lightning.callbacks import (
     LearningRateMonitor,
@@ -51,6 +52,13 @@ def main(argv=None):
         default=None,
         help="GPUs to use; overrides optim.num_devices. SLURM refuses a mismatch "
              "with --ntasks-per-node, so an interactive node with one task needs 1",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="random seed for weight init, dropout and shuffling; overrides "
+             "optim.train_seed. Unset in both places leaves the run unseeded",
     )
     parser.add_argument(
         "--resume",
@@ -103,6 +111,17 @@ def main(argv=None):
 
     if args.num_devices is not None:
         config["optim"]["num_devices"] = args.num_devices
+
+    # Seed before the datamodule and model are built. Every DDP rank runs this
+    # with the same value, and seed_everything exports PL_GLOBAL_SEED, which
+    # Lightning's distributed sampler shuffles with. optim.train_seed is logged
+    # to W&B with the other optim settings.
+    if args.seed is not None:
+        config["optim"]["train_seed"] = args.seed
+    train_seed = config["optim"].get("train_seed")
+    if train_seed is not None:
+        seed_everything(int(train_seed), workers=True)
+    logger.info("train_seed: %s", train_seed)
 
     logger.info("config_settings")
 

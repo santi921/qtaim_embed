@@ -133,6 +133,19 @@ def test_test_only_flag_and_best_ckpt_are_wired(module):
     assert 'config["optim"]["num_devices"] = args.num_devices' in text
 
 
+def test_node_train_seed_is_wired():
+    """--seed / optim.train_seed seeds the run before data and model are built."""
+    src = importlib.import_module("qtaim_embed.scripts.train.train_qtaim_node")
+    text = open(src.__file__).read()
+    assert '"--seed"' in text
+    assert 'config["optim"]["train_seed"] = args.seed' in text
+    seeded = text.index("seed_everything(int(train_seed), workers=True)")
+    assert seeded < text.index("LMDBDataModule(config=config)")
+    assert seeded < text.index("load_node_level_model_from_config(config")
+    # unset must stay unseeded: the call is guarded
+    assert "if train_seed is not None:" in text
+
+
 class TestCheckpointLoading:
     """torch >= 2.6 defaults torch.load to weights_only=True.
 
