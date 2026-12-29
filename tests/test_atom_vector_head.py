@@ -154,32 +154,60 @@ def test_vector_loss_masks_missing_labels():
     target[0, 0] = float("nan")
     target[3, 0, 1] = float("inf")
     target[:, 1] = float("nan")
-    scalar = torch.tensor(0.7, dtype=torch.float64)
-    loss = model._vector_loss(pred, target, "train", scalar, n=6)
+    loss = model._vector_loss(pred, target, "train")
     keep = [1, 2, 4, 5]
     want = ((pred[keep, 0] - target[keep, 0] / SCALES[0]) ** 2).mean()
     assert torch.isfinite(loss) and torch.allclose(loss, want, atol=1e-12)
-    assert torch.allclose(model.vec_metrics["vec_train"].compute(), want.float(), atol=1e-6)
-    assert torch.allclose(model.vec_metrics["charge_train"].compute(), scalar.float(), atol=1e-6)
-    mae = (pred[keep, 0] * SCALES[0] - target[keep, 0]).abs().mean()
-    assert torch.allclose(model.vec_metrics["mae0_train"].compute(), mae.float(), atol=1e-6)
-    # the all-missing target received no update
-    assert float(model.vec_metrics["mae1_train"].weight) == 0.0
+    # labelled-atom counts: 4 for the first target, none for the all-missing one
+    assert float(model.vec_metrics["cnt0_train"].compute()) == 4.0
+    assert float(model.vec_metrics["cnt1_train"].compute()) == 0.0
+    model.vec_metrics["charge_train"].update(torch.tensor(0.7), weight=6)
+    total = model._epoch_vector_loss("train")
+    assert torch.allclose(total, 0.7 + want.float(), atol=1e-6)
 
-    weighted = _model(vector_loss_weight=2.5).double()._vector_loss(pred, target, "val", scalar, n=6)
-    assert torch.allclose(weighted, 2.5 * want, atol=1e-12)
+    weighted = _model(vector_loss_weight=2.5).double()
+    assert torch.allclose(weighted._vector_loss(pred, target, "val"), 2.5 * want, atol=1e-12)
+    weighted.vec_metrics["charge_val"].update(torch.tensor(0.7), weight=6)
+    assert torch.allclose(weighted._epoch_vector_loss("val"), 0.7 + 2.5 * want.float(), atol=1e-6)
+
+
+def test_epoch_vector_loss_is_a_mean_over_labelled_atoms():
+    model = _model(vector_targets=[VEC[0]], vector_scales=[1.0]).double()
+    # batch A: 10 labelled atoms with error 1 per component; batch B: 1 labelled atom
+    # (error 3 per component) among 10. Per-batch means would average 1 and 9.
+    pred_a, tgt_a = torch.ones(10, 1, 3, dtype=torch.float64), torch.zeros(10, 1, 3, dtype=torch.float64)
+    pred_b = torch.full((10, 1, 3), 3.0, dtype=torch.float64)
+    tgt_b = torch.full((10, 1, 3), float("nan"), dtype=torch.float64)
+    tgt_b[0] = 0.0
+    model._vector_loss(pred_a, tgt_a, "val")
+    model._vector_loss(pred_b, tgt_b, "val")
+    model.vec_metrics["charge_val"].update(torch.tensor(0.0), weight=20)
+    want = (10 * 3 * 1.0 + 1 * 3 * 9.0) / (3 * 11)
+    assert torch.allclose(model._epoch_vector_loss("val"), torch.tensor(want), atol=1e-6)
+    # reset by the epoch end: an epoch without any vector label reports the scalar loss alone
+    model.vec_metrics["charge_val"].update(torch.tensor(0.4), weight=5)
+    assert torch.allclose(model._epoch_vector_loss("val"), torch.tensor(0.4), atol=1e-6)
+
+
+def test_monitor_defaults_and_override():
+    assert _model().hparams.monitor == "val_loss"
+    assert _model(vectors=False).hparams.monitor == "val_mae"
+    assert _model(vectors=False, monitor="val_loss").hparams.monitor == "val_loss"
+    assert _model(monitor="val_mae").hparams.monitor == "val_mae"
+    for model, want in ((_model(), "val_loss"), (_model(vectors=False), "val_mae")):
+        _, schedulers = model.configure_optimizers()
+        assert schedulers[0]["monitor"] == want
 
 
 def test_subset_of_stored_targets_needs_and_uses_vector_columns():
     pred = torch.randn(6, 1, 3, dtype=torch.float64)
     target = torch.randn(6, 2, 3, dtype=torch.float64)
-    scalar = torch.tensor(0.0, dtype=torch.float64)
     # one target against two stored columns must not broadcast silently
     one = _model(vector_targets=[VEC[1]], vector_scales=[SCALES[1]]).double()
     with pytest.raises(ValueError, match="vector_columns"):
-        one._vector_loss(pred, target, "train", scalar, n=6)
+        one._vector_loss(pred, target, "train")
     picked = _model(vector_targets=[VEC[1]], vector_scales=[SCALES[1]], vector_columns=[1]).double()
-    loss = picked._vector_loss(pred, target, "train", scalar, n=6)
+    loss = picked._vector_loss(pred, target, "train")
     want = ((pred[:, 0] - target[:, 1] / SCALES[1]) ** 2).mean()
     assert torch.allclose(loss, want, atol=1e-12)
     assert picked.hparams.vector_columns == [1]
@@ -250,6 +278,24 @@ def test_fit_logs_split_losses_and_checkpoint_round_trips(tmp_path):
     assert torch.equal(q0, q1) and torch.equal(v0, v1)
 
 
+def test_sets_without_vector_labels_are_scored_on_the_scalar_heads(tmp_path):
+    def strip(loader):
+        graphs = list(loader.dataset)
+        for g in graphs:
+            del g["atom"].vec_labels
+        return DataLoader(graphs, batch_size=4, collate_fn=_collate)
+
+    kw = dict(max_epochs=1, accelerator="cpu", devices=1, logger=False, enable_checkpointing=False,
+              enable_progress_bar=False, num_sanity_val_steps=0)
+    trainer = pl.Trainer(**kw)
+    trainer.fit(_model(), _loader(), strip(_loader()))
+    m = trainer.callback_metrics
+    assert torch.isfinite(m["val_loss"]) and torch.allclose(m["val_loss"], m["val_loss_charge"], rtol=1e-5)
+    assert "val_loss_vec" not in m and "train_loss_vec" in m
+    with pytest.raises(ValueError, match="vec_labels"):
+        pl.Trainer(**kw).fit(_model(), strip(_loader()), _loader())
+
+
 def test_checkpoint_without_vector_hparams_still_loads(tmp_path):
     model = _model(vectors=False)
     trainer = pl.Trainer(max_epochs=1, accelerator="cpu", devices=1, logger=False,
@@ -259,17 +305,26 @@ def test_checkpoint_without_vector_hparams_still_loads(tmp_path):
     path = str(tmp_path / "old.ckpt")
     trainer.save_checkpoint(path)
     ckpt = torch.load(path, weights_only=False)
-    for key in ("vector_targets", "vector_scales", "vector_loss_weight", "vector_head_hidden", "vector_columns"):
+    for key in ("vector_targets", "vector_scales", "vector_loss_weight", "vector_head_hidden", "vector_columns", "monitor"):
         ckpt["hyper_parameters"].pop(key)
     torch.save(ckpt, path)
     loaded = GCNNodePred.load_from_checkpoint(path, weights_only=False)
-    assert loaded.vector_head is None
+    assert loaded.vector_head is None and loaded.hparams.monitor == "val_mae"
 
 
-def test_collate_carries_vec_labels():
+def test_collate_carries_vec_labels_and_fills_missing_ones_with_nan():
     batch = collate_hetero_direct([_graph(4, 0), _graph(6, 1)])
     assert batch["atom"].vec_labels.shape == (10, 2, 3)
     plain = [_graph(4, 0), _graph(6, 1)]
     for g in plain:
         del g["atom"].vec_labels
     assert "vec_labels" not in collate_hetero_direct(plain)["atom"]
+
+    # a graph without vector labels shares a batch with one that has them
+    a, b, c = _graph(4, 0), _graph(6, 1), _graph(3, 2)
+    del a["atom"].vec_labels, c["atom"].vec_labels
+    mixed = collate_hetero_direct([a, b, c])
+    assert not hasattr(mixed, "to_data_list") and mixed["atom"].vec_labels.shape == (13, 2, 3)
+    assert torch.isnan(mixed["atom"].vec_labels[:4]).all() and torch.isnan(mixed["atom"].vec_labels[10:]).all()
+    assert torch.equal(mixed["atom"].vec_labels[4:10], b["atom"].vec_labels)
+    assert mixed["atom"].vec_labels.dtype == b["atom"].vec_labels.dtype

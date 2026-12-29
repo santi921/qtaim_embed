@@ -259,6 +259,7 @@ def load_node_level_model_from_config(config):
         vector_loss_weight=config.get("vector_loss_weight", 1.0),
         vector_head_hidden=config.get("vector_head_hidden", 128),
         vector_columns=config.get("vector_columns"),
+        monitor=config.get("monitor"),
     )
     # model.to(device)
 
