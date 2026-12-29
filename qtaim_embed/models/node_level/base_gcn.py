@@ -355,14 +355,22 @@ class GCNNodePred(pl.LightningModule):
             # rank-synced epoch statistics: the mean scalar loss, and per vector
             # target the sums of squared and absolute scaled errors and the number
             # of labelled atoms, so the epoch values are means over labelled atoms
-            # whatever the label coverage of each batch
+            # whatever the label coverage of each batch. nan_strategy="disable":
+            # a NaN loss must reach the epoch value. The default drops the NaN
+            # update while the atom count is still added, which would log a
+            # diverged vector head as loss 0 and let val_loss pick that epoch.
             self.vec_metrics = torch.nn.ModuleDict(
-                {f"charge_{m}": torchmetrics.MeanMetric() for m in ("train", "val", "test")}
+                {
+                    f"charge_{m}": torchmetrics.MeanMetric(nan_strategy="disable")
+                    for m in ("train", "val", "test")
+                }
             )
             for m in ("train", "val", "test"):
                 for t in range(n_vec):
                     for kind in ("sse", "sae", "cnt"):
-                        self.vec_metrics[f"{kind}{t}_{m}"] = torchmetrics.SumMetric()
+                        self.vec_metrics[f"{kind}{t}_{m}"] = torchmetrics.SumMetric(
+                            nan_strategy="disable"
+                        )
         self.target_dict = target_dict
 
         self.loss = self.loss_function()
@@ -608,14 +616,12 @@ class GCNNodePred(pl.LightningModule):
         loss = all_loss.sum()
         if vec_pred is not None:
             self.vec_metrics[f"charge_{mode}"].update(loss.detach(), weight=len(labels))
+            # a batch whose graphs all lack vector labels adds no vector loss: a
+            # validation or test set without them is scored on the scalar heads
+            # only, and a partly labelled train set may draw such a batch. A
+            # train epoch without any vector label is an error (_epoch_vector_loss).
             if "vec_labels" in batch_graph["atom"]:
                 loss = loss + self._vector_loss(vec_pred, batch_graph["atom"].vec_labels, mode)
-            elif mode == "train":
-                raise ValueError(
-                    f"the model has vector_targets {self.hparams.vector_targets} but the training "
-                    "batch carries no atom.vec_labels; train on graphs that have them"
-                )
-            # a validation or test set without vector labels is scored on the scalar heads only
 
         # log loss
         self.log(
@@ -752,6 +758,12 @@ class GCNNodePred(pl.LightningModule):
         # get epoch number
         if self.trainer.current_epoch == 0:
             self.log("val_mae", 10000000.0, prog_bar=False, sync_dist=False)
+            # same placeholder for another monitor, but only if validation has
+            # not logged it (e.g. check_val_every_n_epoch > 1): the plateau
+            # scheduler needs the key at its first step
+            monitor = getattr(self.hparams, "monitor", None) or "val_mae"
+            if monitor != "val_mae" and monitor not in self.trainer.callback_metrics:
+                self.log(monitor, 10000000.0, prog_bar=False, sync_dist=False)
 
         # TorchMetrics .compute() already syncs across ranks; sync_dist=False avoids double-sync
         self.log("train_r2", r2.median(), prog_bar=False, sync_dist=False)
@@ -910,6 +922,11 @@ class GCNNodePred(pl.LightningModule):
                     sync_dist=False,
                 )
         if not any_labels:
+            if mode == "train":
+                raise ValueError(
+                    f"the model has vector_targets {self.hparams.vector_targets} but no graph of "
+                    "the training epoch carried a finite atom.vec_labels; train on graphs that have them"
+                )
             return charge
         self.log(f"{mode}_loss_vec", vec_loss, prog_bar=False, sync_dist=False)
         return charge + self.hparams.vector_loss_weight * vec_loss

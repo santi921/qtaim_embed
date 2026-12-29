@@ -189,6 +189,22 @@ def test_epoch_vector_loss_is_a_mean_over_labelled_atoms():
     assert torch.allclose(model._epoch_vector_loss("val"), torch.tensor(0.4), atol=1e-6)
 
 
+def test_nan_vector_error_reaches_the_epoch_loss():
+    model = _model(vector_targets=[VEC[0]], vector_scales=[1.0]).double()
+    good, target = torch.ones(4, 1, 3, dtype=torch.float64), torch.zeros(4, 1, 3, dtype=torch.float64)
+    bad = torch.full((4, 1, 3), float("nan"), dtype=torch.float64)
+    model._vector_loss(good, target, "val")
+    assert not torch.isfinite(model._vector_loss(bad, target, "val"))
+    model.vec_metrics["charge_val"].update(torch.tensor(0.3), weight=8)
+    # a diverged batch must not be averaged away as zero error over its atoms
+    assert torch.isnan(model._epoch_vector_loss("val"))
+    # the same for a NaN scalar loss
+    model._vector_loss(good, target, "val")
+    model.vec_metrics["charge_val"].update(torch.tensor(float("nan")), weight=4)
+    model.vec_metrics["charge_val"].update(torch.tensor(0.3), weight=4)
+    assert torch.isnan(model._epoch_vector_loss("val"))
+
+
 def test_monitor_defaults_and_override():
     assert _model().hparams.monitor == "val_loss"
     assert _model(vectors=False).hparams.monitor == "val_mae"
@@ -278,22 +294,47 @@ def test_fit_logs_split_losses_and_checkpoint_round_trips(tmp_path):
     assert torch.equal(q0, q1) and torch.equal(v0, v1)
 
 
-def test_sets_without_vector_labels_are_scored_on_the_scalar_heads(tmp_path):
-    def strip(loader):
-        graphs = list(loader.dataset)
-        for g in graphs:
-            del g["atom"].vec_labels
-        return DataLoader(graphs, batch_size=4, collate_fn=_collate)
+_FIT = dict(accelerator="cpu", devices=1, logger=False, enable_checkpointing=False,
+            enable_progress_bar=False, num_sanity_val_steps=0)
 
-    kw = dict(max_epochs=1, accelerator="cpu", devices=1, logger=False, enable_checkpointing=False,
-              enable_progress_bar=False, num_sanity_val_steps=0)
-    trainer = pl.Trainer(**kw)
-    trainer.fit(_model(), _loader(), strip(_loader()))
+
+def _strip(loader, which=None):
+    graphs = list(loader.dataset)
+    for i, g in enumerate(graphs):
+        if which is None or i in which:
+            del g["atom"].vec_labels
+    return DataLoader(graphs, batch_size=4, collate_fn=_collate)
+
+
+def test_sets_without_vector_labels_are_scored_on_the_scalar_heads():
+    trainer = pl.Trainer(max_epochs=1, **_FIT)
+    trainer.fit(_model(), _loader(), _strip(_loader()))
     m = trainer.callback_metrics
     assert torch.isfinite(m["val_loss"]) and torch.allclose(m["val_loss"], m["val_loss_charge"], rtol=1e-5)
     assert "val_loss_vec" not in m and "train_loss_vec" in m
+    # a train set with no vector label at all is an error, reported at the end of the epoch
     with pytest.raises(ValueError, match="vec_labels"):
-        pl.Trainer(**kw).fit(_model(), strip(_loader()), _loader())
+        pl.Trainer(max_epochs=1, **_FIT).fit(_model(), _strip(_loader()), _loader())
+
+
+def test_partly_labelled_train_set_with_an_unlabelled_batch_trains():
+    # the first batch (graphs 0-3) has no vector labels at all, the second has them
+    trainer = pl.Trainer(max_epochs=1, **_FIT)
+    trainer.fit(_model(), _strip(_loader(), which={0, 1, 2, 3}), _loader())
+    m = trainer.callback_metrics
+    assert torch.isfinite(m["train_loss"]) and torch.isfinite(m["train_loss_vec"])
+    assert torch.allclose(m["train_loss"], m["train_loss_charge"] + m["train_loss_vec"], rtol=1e-4)
+
+
+def test_monitor_is_seeded_when_validation_skips_the_first_epoch():
+    # no validation in epoch 0: the plateau scheduler still finds val_loss at its first step
+    trainer = pl.Trainer(max_epochs=2, check_val_every_n_epoch=2, **_FIT)
+    trainer.fit(_model(), _loader(), _loader())
+    assert trainer.callback_metrics["val_loss"] < 1e6
+    # with validation every epoch the placeholder never replaces the real value
+    trainer = pl.Trainer(max_epochs=1, **_FIT)
+    trainer.fit(_model(), _loader(), _loader())
+    assert trainer.callback_metrics["val_loss"] < 1e6
 
 
 def test_checkpoint_without_vector_hparams_still_loads(tmp_path):
