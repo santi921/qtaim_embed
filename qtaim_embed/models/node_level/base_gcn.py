@@ -25,6 +25,7 @@ from qtaim_embed.models.layers import (
 )
 from qtaim_embed.models.encoders import attach_encoder, check_encoder_hparams, encode_atom_inputs
 from qtaim_embed.models.layers_dense import DenseHeteroBatch, DenseResidualBlock, to_dense_hetero
+from qtaim_embed.models.node_level.vector_head import AtomVectorHead
 from qtaim_embed.models.optim import build_adam
 import torch.autograd.profiler as profiler
 
@@ -72,6 +73,11 @@ class GCNNodePred(pl.LightningModule):
         bn_before_activation: bool, conv -> BN -> activation -> dropout instead of BN last (see docs/research/2026-09-tm-react-eval-divergence.md)
         global_aggr: str, "sum" (GraphConv add) or "mean" for the a2g / b2g relations into the global node
         compile_mode: str, torch.compile mode for the dense conv stack: "reduce-overhead" (CUDA graphs, default) or "default" (plain inductor; required with accumulate_grad_batches > 1, whose accumulated .grad tensors alias CUDA-graph outputs)
+        vector_targets: list of str, names of per-atom vector targets read from atom.vec_labels (N, n_targets, 3), in stored order; empty (default) builds no vector head. Needs encoder_fn "equivariant" with encoder_lmax >= 1 and conv_fn "GraphConvDropoutBatch"
+        vector_scales: list of float, one positive scale per vector target; the loss compares prediction and label / scale (no mean shift, which would break equivariance)
+        vector_columns: list of int, column of atom.vec_labels for each vector target; None (default) means the stored columns are exactly the targets, in order. Needed to train on a subset of the stored targets
+        vector_loss_weight: float, weight of the vector loss added to the scalar loss
+        vector_head_hidden: int, hidden width of the vector head's gate MLP
 
     """
 
@@ -117,6 +123,11 @@ class GCNNodePred(pl.LightningModule):
         bn_before_activation: bool = False,
         global_aggr: str = "sum",
         compile_mode: str = "reduce-overhead",
+        vector_targets: Optional[List[str]] = None,
+        vector_scales: Optional[List[float]] = None,
+        vector_loss_weight: float = 1.0,
+        vector_head_hidden: int = 128,
+        vector_columns: Optional[List[int]] = None,
     ):
         super().__init__()
         self.learning_rate = lr
@@ -146,6 +157,23 @@ class GCNNodePred(pl.LightningModule):
             )
 
         check_encoder_hparams(encoder_fn, compiled, conv_fn)
+
+        vector_targets = list(vector_targets or [])
+        vector_scales = [float(s) for s in (vector_scales or [])]
+        if vector_targets:
+            assert encoder_fn == "equivariant" and encoder_lmax >= 1, (
+                "vector_targets need encoder_fn='equivariant' with encoder_lmax >= 1, "
+                f"got encoder_fn={encoder_fn!r}, encoder_lmax={encoder_lmax}"
+            )
+            assert conv_fn == "GraphConvDropoutBatch", (
+                f"vector_targets are implemented for conv_fn='GraphConvDropoutBatch', got {conv_fn!r}"
+            )
+            assert len(vector_scales) == len(vector_targets) and all(s > 0 for s in vector_scales), (
+                f"vector_scales must hold one positive scale per vector target, got {vector_scales}"
+            )
+            assert vector_columns is None or (
+                len(vector_columns) == len(vector_targets) and all(c >= 0 for c in vector_columns)
+            ), f"vector_columns must hold one column index per vector target, got {vector_columns}"
 
         params = {
             "atom_input_size": atom_input_size,
@@ -189,6 +217,11 @@ class GCNNodePred(pl.LightningModule):
             "bn_before_activation": bn_before_activation,
             "global_aggr": global_aggr,
             "compile_mode": compile_mode,
+            "vector_targets": vector_targets,
+            "vector_scales": vector_scales,
+            "vector_loss_weight": vector_loss_weight,
+            "vector_head_hidden": vector_head_hidden,
+            "vector_columns": None if vector_columns is None else [int(c) for c in vector_columns],
         }
 
         self.hparams.update(params)
@@ -298,6 +331,29 @@ class GCNNodePred(pl.LightningModule):
         self.conv_layers = nn.ModuleList(self.conv_layers)
         self._dense_blocks_fn = self._run_dense_blocks
         # print(self.conv_layers)
+        self.vector_head = None
+        if self.hparams.vector_targets:
+            n_vec = len(self.hparams.vector_targets)
+            # gate input: the atom state entering the last conv layer
+            state_size = (
+                self.hparams.hidden_size
+                if self.hparams.n_conv_layers > 1
+                else self.hparams.embedding_size
+            )
+            self.vector_head = AtomVectorHead(
+                state_size, self.hparams.encoder_hidden, n_vec, self.hparams.vector_head_hidden
+            )
+            self.register_buffer(
+                "vector_scale", torch.tensor(self.hparams.vector_scales, dtype=torch.float32)
+            )
+            # rank-synced epoch means: scalar loss, vector loss, per-target MAE in label units
+            self.vec_metrics = torch.nn.ModuleDict(
+                {
+                    f"{kind}_{m}": torchmetrics.MeanMetric()
+                    for m in ("train", "val", "test")
+                    for kind in ["charge", "vec"] + [f"mae{t}" for t in range(n_vec)]
+                }
+            )
         self.target_dict = target_dict
 
         self.loss = self.loss_function()
@@ -370,8 +426,26 @@ class GCNNodePred(pl.LightningModule):
         """
         Forward pass with JIT compatibility
         """
+        return self._forward_impl(graph, inputs)[0]
 
-        inputs = encode_atom_inputs(self.encoder, graph, inputs)
+    def forward_with_vectors(self, graph: HeteroData, inputs: dict, unscale: bool = False):
+        """(scalar outputs per node type, atom vectors (N, n_targets, 3)).
+
+        The vectors are in scaled units (label / vector_scales), or in label
+        units with unscale=True.
+        """
+        assert self.vector_head is not None, "model was built without vector_targets"
+        feats, vec = self._forward_impl(graph, inputs, with_vectors=True)
+        if unscale:
+            vec = vec * self.vector_scale.to(vec.dtype)[None, :, None]
+        return feats, vec
+
+    def _forward_impl(self, graph: HeteroData, inputs: dict, with_vectors: bool = False):
+        enc_vectors = atom_state = None
+        if with_vectors:
+            inputs, enc_vectors = encode_atom_inputs(self.encoder, graph, inputs, return_vectors=True)
+        else:
+            inputs = encode_atom_inputs(self.encoder, graph, inputs)
         feats = self.embedding(inputs)
 
         # Extract edge_index_dict from PyG HeteroData graph
@@ -383,6 +457,8 @@ class GCNNodePred(pl.LightningModule):
         else:
             conv_iter = enumerate(self.conv_layers)
         for ind, conv in conv_iter:
+            if with_vectors and ind == len(self.conv_layers) - 1:
+                atom_state = feats["atom"]
             feats = conv(feats, edge_index_dict)
 
             if self.hparams.conv_fn == "GATConv":
@@ -401,7 +477,8 @@ class GCNNodePred(pl.LightningModule):
                 filtered_feats[k] = v
         feats = filtered_feats
 
-        return feats
+        vec = self.vector_head(atom_state, enc_vectors) if with_vectors else None
+        return feats, vec
 
     def _dense_conv_stack(self, graph, feats):
         """conv_fn="ResidualBlockDense": pad to (N_b, B_b) blocks, run the blocks
@@ -484,9 +561,13 @@ class GCNNodePred(pl.LightningModule):
         labels_list = []
         # Extract node features from PyG HeteroData
         feat_dict = {ntype: batch_graph[ntype].feat for ntype in batch_graph.node_types}
-        logits = self.forward(
-            batch_graph, feat_dict
-        )  # returns a dict of node types
+        vec_pred = None
+        if self.vector_head is not None:
+            logits, vec_pred = self.forward_with_vectors(batch_graph, feat_dict)
+        else:
+            logits = self.forward(
+                batch_graph, feat_dict
+            )  # returns a dict of node types
         with profiler.record_function("Post Forward"):
             max_nodes = -1
 
@@ -515,10 +596,16 @@ class GCNNodePred(pl.LightningModule):
             if isinstance(all_loss, list):
                 all_loss = torch.stack(all_loss)
 
+        loss = all_loss.sum()
+        if vec_pred is not None:
+            loss = loss + self._vector_loss(
+                vec_pred, batch_graph["atom"].vec_labels, mode, loss, len(labels)
+            )
+
         # log loss
         self.log(
             f"{mode}_loss",
-            all_loss.sum(),
+            loss,
             on_step=False,
             on_epoch=True,
             prog_bar=True,
@@ -529,10 +616,42 @@ class GCNNodePred(pl.LightningModule):
             # (2026-09-09 smoke). The synced metrics come from torchmetrics.
             sync_dist=False,
         )
-        self.loss_metrics[f"m_{mode}"].update(all_loss.sum().detach(), weight=len(labels))
+        self.loss_metrics[f"m_{mode}"].update(loss.detach(), weight=len(labels))
         self.update_metrics(logits, labels, mode)
 
-        return all_loss.sum()
+        return loss
+
+    def _vector_loss(self, pred, target, mode: str, scalar_loss, n: int):
+        """Weighted, masked MSE of the scaled atom vectors.
+
+        One MSE per target over the atoms whose label is finite, summed over
+        targets. Also feeds the epoch means logged by _log_epoch_loss:
+        {mode}_loss_charge (the scalar loss, comparable with runs that have no
+        vector head), {mode}_loss_vec, and {mode}_vec_mae_<target> in label units.
+        """
+        columns = getattr(self.hparams, "vector_columns", None)
+        if columns is not None:
+            target = target[:, columns]
+        if target.shape != pred.shape:
+            raise ValueError(
+                f"atom.vec_labels has shape {tuple(target.shape)} after column selection but the "
+                f"model predicts {tuple(pred.shape)}; set vector_columns to pick the stored "
+                f"columns of {self.hparams.vector_targets}"
+            )
+        target = target.to(pred.dtype)
+        scale = self.vector_scale.to(pred.dtype)
+        ok = torch.isfinite(target).all(dim=2)
+        diff = (pred - torch.nan_to_num(target, posinf=0.0, neginf=0.0) / scale[None, :, None]) * ok.unsqueeze(2)
+        n_ok = ok.sum(dim=0)
+        denom = 3.0 * n_ok.clamp(min=1)
+        vec_loss = ((diff**2).sum(dim=(0, 2)) / denom).sum()
+        mae = diff.detach().abs().sum(dim=(0, 2)) * scale / denom
+        self.vec_metrics[f"charge_{mode}"].update(scalar_loss.detach(), weight=n)
+        self.vec_metrics[f"vec_{mode}"].update(vec_loss.detach(), weight=n)
+        for t in range(len(self.hparams.vector_targets)):
+            if n_ok[t] > 0:
+                self.vec_metrics[f"mae{t}_{mode}"].update(mae[t], weight=n_ok[t])
+        return self.hparams.vector_loss_weight * vec_loss
 
     def loss_function(self):
         """
@@ -740,6 +859,16 @@ class GCNNodePred(pl.LightningModule):
         self.loss_metrics[f"m_{mode}"].reset()
         if torch.isfinite(loss):
             self.log(f"{mode}_loss", loss, prog_bar=True, sync_dist=False)
+        if self.vector_head is not None:
+            names = {"charge": f"{mode}_loss_charge", "vec": f"{mode}_loss_vec"}
+            for t, target in enumerate(self.hparams.vector_targets):
+                names[f"mae{t}"] = f"{mode}_vec_mae_{target}"
+            for kind, name in names.items():
+                metric = self.vec_metrics[f"{kind}_{mode}"]
+                value = metric.compute()
+                metric.reset()
+                if torch.isfinite(value):
+                    self.log(name, value, prog_bar=False, sync_dist=False)
 
     def compute_metrics(self, mode):
         """

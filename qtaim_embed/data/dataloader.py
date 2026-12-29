@@ -16,8 +16,8 @@ def _get_ndata(data, key):
 
 
 # node-store tensors concatenated by the direct collate; anything else on a
-# store is ignored (the model reads feat/labels/pos/z and batch only)
-_COLLATE_NODE_KEYS = ("feat", "labels", "pos", "z")
+# store is ignored (the model reads feat/labels/pos/z/vec_labels and batch only)
+_COLLATE_NODE_KEYS = ("feat", "labels", "pos", "z", "vec_labels")
 
 
 def collate_hetero_direct(graphs: Sequence[HeteroData]) -> HeteroData:

@@ -44,6 +44,7 @@ class EquivariantEncoder(nn.Module):
         if tp_mode not in ("channelwise", "fully_connected"):
             raise ValueError(f"tp_mode must be 'channelwise' or 'fully_connected', got {tp_mode!r}")
         self.hidden_channels = hidden_channels
+        self.lmax = lmax
         self.cutoff = cutoff
         self.tp_mode = tp_mode
 
@@ -116,3 +117,16 @@ class EquivariantEncoder(nn.Module):
     def forward(self, pos, z, batch=None):
         # invariant scalar readout: the 0e block leads the irreps layout
         return self.forward_features(pos, z, batch)[:, : self.hidden_channels]
+
+    def forward_scalars_vectors(self, pos, z, batch=None):
+        """(scalars (N, C), vectors (N, C, 3)) from one pass.
+
+        The vectors are the 1o block. e3nn's l=1 basis is the Cartesian vector
+        basis (D^1(R) = R), so they rotate with the positions and flip under
+        inversion, with components in x, y, z order.
+        """
+        if self.lmax < 1:
+            raise ValueError("vector readout needs encoder_lmax >= 1")
+        h = self.forward_features(pos, z, batch)
+        c = self.hidden_channels
+        return h[:, :c], h[:, c : 4 * c].reshape(-1, c, 3)
