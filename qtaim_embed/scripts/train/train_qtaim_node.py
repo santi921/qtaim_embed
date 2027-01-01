@@ -191,7 +191,9 @@ def main(argv=None):
     checkpoint_callback = ModelCheckpoint(
         dirpath=config["dataset"]["log_save_dir"],
         filename="model_lightning_{epoch:03d}-{val_loss:.4f}",
-        monitor="val_mae",
+        # the model's monitor (also its LR scheduler's): val_mae, scalar heads
+        # only, unless the model has vector targets or model.monitor says otherwise
+        monitor=getattr(model.hparams, "monitor", None) or "val_mae",
         mode="min",
         auto_insert_metric_name=True,
     )

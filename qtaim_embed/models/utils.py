@@ -254,6 +254,12 @@ def load_node_level_model_from_config(config):
         bn_before_activation=config.get("bn_before_activation", True),
         global_aggr=config.get("global_aggr", "sum"),
         compile_mode=config.get("compile_mode", "reduce-overhead"),
+        vector_targets=config.get("vector_targets"),
+        vector_scales=config.get("vector_scales"),
+        vector_loss_weight=config.get("vector_loss_weight", 1.0),
+        vector_head_hidden=config.get("vector_head_hidden", 128),
+        vector_columns=config.get("vector_columns"),
+        monitor=config.get("monitor"),
     )
     # model.to(device)
 

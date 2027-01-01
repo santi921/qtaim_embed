@@ -16,8 +16,11 @@ def _get_ndata(data, key):
 
 
 # node-store tensors concatenated by the direct collate; anything else on a
-# store is ignored (the model reads feat/labels/pos/z and batch only)
+# store is ignored (the model reads feat/labels/pos/z/vec_labels and batch only)
 _COLLATE_NODE_KEYS = ("feat", "labels", "pos", "z")
+# optional label tensors: a graph without one gets NaN rows, which the loss
+# masks, so graphs with and without it can share a batch
+_COLLATE_NAN_FILL_KEYS = ("vec_labels",)
 
 
 def collate_hetero_direct(graphs: Sequence[HeteroData]) -> HeteroData:
@@ -55,6 +58,17 @@ def _collate_hetero_direct(graphs: Sequence[HeteroData]) -> HeteroData:
                 raise KeyError(f"node type {nt!r}: graphs disagree on {_COLLATE_NODE_KEYS}")
         for key in present:
             out[nt][key] = torch.cat([s[key] for s in stores], 0)
+        for key in _COLLATE_NAN_FILL_KEYS:
+            ref = next((s[key] for s in stores if key in s), None)
+            if ref is not None:
+                out[nt][key] = torch.cat(
+                    [
+                        s[key] if key in s
+                        else ref.new_full((s.num_nodes, *ref.shape[1:]), float("nan"))
+                        for s in stores
+                    ],
+                    0,
+                )
         out[nt].num_nodes = int(cum[-1])
         out[nt].batch = torch.repeat_interleave(torch.arange(n_graphs), counts)
         out[nt].ptr = cum
