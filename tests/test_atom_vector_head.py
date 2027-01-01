@@ -61,6 +61,12 @@ def _run(model, batch, pos=None):
     return out["atom"], vec
 
 
+def _scalar_loss(model, mode, loss, rows):
+    """What shared_step records for one batch: its scalar loss and its label rows."""
+    model.vec_metrics[f"charge_sum_{mode}"].update(torch.tensor(loss * rows))
+    model.vec_metrics[f"charge_cnt_{mode}"].update(rows)
+
+
 def test_encoder_scalars_and_vectors_are_the_feature_blocks():
     torch.manual_seed(0)
     enc = EquivariantEncoder(hidden_channels=8, num_interactions=2, lmax=2).eval()
@@ -161,13 +167,13 @@ def test_vector_loss_masks_missing_labels():
     # labelled-atom counts: 4 for the first target, none for the all-missing one
     assert float(model.vec_metrics["cnt0_train"].compute()) == 4.0
     assert float(model.vec_metrics["cnt1_train"].compute()) == 0.0
-    model.vec_metrics["charge_train"].update(torch.tensor(0.7), weight=6)
+    _scalar_loss(model, "train", 0.7, 6)
     total = model._epoch_vector_loss("train")
     assert torch.allclose(total, 0.7 + want.float(), atol=1e-6)
 
     weighted = _model(vector_loss_weight=2.5).double()
     assert torch.allclose(weighted._vector_loss(pred, target, "val"), 2.5 * want, atol=1e-12)
-    weighted.vec_metrics["charge_val"].update(torch.tensor(0.7), weight=6)
+    _scalar_loss(weighted, "val", 0.7, 6)
     assert torch.allclose(weighted._epoch_vector_loss("val"), 0.7 + 2.5 * want.float(), atol=1e-6)
 
 
@@ -181,12 +187,29 @@ def test_epoch_vector_loss_is_a_mean_over_labelled_atoms():
     tgt_b[0] = 0.0
     model._vector_loss(pred_a, tgt_a, "val")
     model._vector_loss(pred_b, tgt_b, "val")
-    model.vec_metrics["charge_val"].update(torch.tensor(0.0), weight=20)
+    _scalar_loss(model, "val", 0.0, 20)
     want = (10 * 3 * 1.0 + 1 * 3 * 9.0) / (3 * 11)
     assert torch.allclose(model._epoch_vector_loss("val"), torch.tensor(want), atol=1e-6)
     # reset by the epoch end: an epoch without any vector label reports the scalar loss alone
-    model.vec_metrics["charge_val"].update(torch.tensor(0.4), weight=5)
+    _scalar_loss(model, "val", 0.4, 5)
     assert torch.allclose(model._epoch_vector_loss("val"), torch.tensor(0.4), atol=1e-6)
+
+
+def test_epoch_scalar_loss_is_a_mean_over_label_rows():
+    # two validation batches of 33 and 3 atoms: the epoch value weights each batch by its
+    # label rows, as the loss of a model without a vector head does, not one vote per batch
+    model = _model().eval()
+    losses, rows = [], []
+    for sizes, seed in (((12, 11, 10), 40), ((3,), 50)):
+        graphs = [_graph(n, seed + i, dtype=torch.float32) for i, n in enumerate(sizes)]
+        for g in graphs:
+            del g["atom"].vec_labels  # no vector labels: the step loss is the scalar loss
+        with torch.no_grad():
+            losses.append(model.shared_step(_collate(graphs), "val"))
+        rows.append(sum(sizes))
+    want = (losses[0] * rows[0] + losses[1] * rows[1]) / sum(rows)
+    assert not torch.isclose(want, (losses[0] + losses[1]) / 2, rtol=1e-2)
+    assert torch.allclose(model._epoch_vector_loss("val"), want, rtol=1e-5)
 
 
 def test_nan_vector_error_reaches_the_epoch_loss():
@@ -195,13 +218,13 @@ def test_nan_vector_error_reaches_the_epoch_loss():
     bad = torch.full((4, 1, 3), float("nan"), dtype=torch.float64)
     model._vector_loss(good, target, "val")
     assert not torch.isfinite(model._vector_loss(bad, target, "val"))
-    model.vec_metrics["charge_val"].update(torch.tensor(0.3), weight=8)
+    _scalar_loss(model, "val", 0.3, 8)
     # a diverged batch must not be averaged away as zero error over its atoms
     assert torch.isnan(model._epoch_vector_loss("val"))
     # the same for a NaN scalar loss
     model._vector_loss(good, target, "val")
-    model.vec_metrics["charge_val"].update(torch.tensor(float("nan")), weight=4)
-    model.vec_metrics["charge_val"].update(torch.tensor(0.3), weight=4)
+    _scalar_loss(model, "val", float("nan"), 4)
+    _scalar_loss(model, "val", 0.3, 4)
     assert torch.isnan(model._epoch_vector_loss("val"))
 
 

@@ -352,25 +352,25 @@ class GCNNodePred(pl.LightningModule):
             self.register_buffer(
                 "vector_scale", torch.tensor(self.hparams.vector_scales, dtype=torch.float32)
             )
-            # rank-synced epoch statistics: the mean scalar loss, and per vector
-            # target the sums of squared and absolute scaled errors and the number
-            # of labelled atoms, so the epoch values are means over labelled atoms
-            # whatever the label coverage of each batch. nan_strategy="disable":
-            # a NaN loss must reach the epoch value. The default drops the NaN
-            # update while the atom count is still added, which would log a
-            # diverged vector head as loss 0 and let val_loss pick that epoch.
+            # rank-synced epoch statistics, all as sums: the scalar loss times the
+            # label rows of its batch and those rows, and per vector target the
+            # squared and absolute scaled errors and the number of labelled atoms.
+            # The epoch values are then means over label rows and over labelled
+            # atoms, whatever the size and label coverage of each batch.
+            # nan_strategy="disable": a NaN loss must reach the epoch value. The
+            # default drops the NaN update while the atom count is still added,
+            # which would log a diverged vector head as loss 0 and let val_loss
+            # pick that epoch. No MeanMetric here: with "disable" it ignores its
+            # weights (torchmetrics 1.9.0).
+            kinds = ["charge_sum", "charge_cnt"]
+            kinds += [f"{kind}{t}" for t in range(n_vec) for kind in ("sse", "sae", "cnt")]
             self.vec_metrics = torch.nn.ModuleDict(
                 {
-                    f"charge_{m}": torchmetrics.MeanMetric(nan_strategy="disable")
+                    f"{kind}_{m}": torchmetrics.SumMetric(nan_strategy="disable")
                     for m in ("train", "val", "test")
+                    for kind in kinds
                 }
             )
-            for m in ("train", "val", "test"):
-                for t in range(n_vec):
-                    for kind in ("sse", "sae", "cnt"):
-                        self.vec_metrics[f"{kind}{t}_{m}"] = torchmetrics.SumMetric(
-                            nan_strategy="disable"
-                        )
         self.target_dict = target_dict
 
         self.loss = self.loss_function()
@@ -615,7 +615,8 @@ class GCNNodePred(pl.LightningModule):
 
         loss = all_loss.sum()
         if vec_pred is not None:
-            self.vec_metrics[f"charge_{mode}"].update(loss.detach(), weight=len(labels))
+            self.vec_metrics[f"charge_sum_{mode}"].update(loss.detach() * len(labels))
+            self.vec_metrics[f"charge_cnt_{mode}"].update(len(labels))
             # a batch whose graphs all lack vector labels adds no vector loss: a
             # validation or test set without them is scored on the scalar heads
             # only, and a partly labelled train set may draw such a batch. A
@@ -906,7 +907,7 @@ class GCNNodePred(pl.LightningModule):
             metric.reset()
             return value
 
-        charge = take("charge")
+        charge = take("charge_sum") / take("charge_cnt")
         if torch.isfinite(charge):
             self.log(f"{mode}_loss_charge", charge, prog_bar=False, sync_dist=False)
         vec_loss, any_labels = torch.zeros_like(charge), False
