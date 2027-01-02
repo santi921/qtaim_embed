@@ -591,3 +591,106 @@ def test_iterative_standard_scaler_merge():
         ), "feature std not equal"
 
 
+def test_merge_unfinalized_scalers_finite(tmp_path):
+    """merge_scalers must handle UNFINALIZED shard scalers (std still zero).
+
+    Regression for the sharded-scaler bug: shards saved unfinalized scalers
+    (save_unfinalized_scaler=True), whose ._std is all zeros because std is
+    only computed in finalize(). Merging must pool sum_x2, not ._std, or the
+    merged std is zero and applying divides by zero -> Inf/NaN everywhere.
+    """
+    ds = get_dataset(
+        log_scale_features=False,
+        log_scale_targets=False,
+        standard_scale_features=False,
+        standard_scale_targets=False,
+    )
+    graphs = ds.graphs
+    half = len(graphs) // 2
+
+    s1 = HeteroGraphStandardScalerIterative(features_tf=True, mean={}, std={})
+    s2 = HeteroGraphStandardScalerIterative(features_tf=True, mean={}, std={})
+    s1.update(graphs[:half])
+    s2.update(graphs[half:])
+    # unfinalized -> std is all zeros, exactly the on-disk shard state
+    for s in (s1, s2):
+        for std in s._std.values():
+            assert int(torch.count_nonzero(std)) == 0
+
+    # round-trip through disk like save_unfinalized_scaler + load_scaler
+    p1, p2 = str(tmp_path / "s1.pt"), str(tmp_path / "s2.pt")
+    s1.save_scaler(p1)
+    s2.save_scaler(p2)
+    l1 = HeteroGraphStandardScalerIterative(features_tf=True, load=True, load_path=p1)
+    l2 = HeteroGraphStandardScalerIterative(features_tf=True, load=True, load_path=p2)
+
+    merged = merge_scalers([l1, l2], features_tf=True, finalize_merged=True)
+
+    # merged std must be finite and strictly positive
+    for std in merged._std.values():
+        assert torch.isfinite(std).all()
+        assert bool((std > 0).all())
+
+    # and match a single-pass finalized scaler over all graphs
+    ref = HeteroGraphStandardScalerIterative(features_tf=True, mean={}, std={})
+    ref.update(graphs)
+    ref.finalize()
+    for nt in merged._std.keys():
+        assert torch.allclose(merged._mean[nt], ref._mean[nt], atol=1e-6)
+        assert torch.allclose(merged._std[nt], ref._std[nt], atol=1e-6)
+
+    # applying the merged scaler yields finite features (no Inf/NaN)
+    out = merged([deepcopy(graphs[0])])[0]
+    for nt in out.node_types:
+        assert torch.isfinite(out[nt].feat).all()
+
+
+def test_merge_constant_feature_unit_std_guard():
+    """A zero-variance (constant) feature must get std=1.0 (sklearn convention).
+
+    With std=epsilon (the old guard), any off-distribution value in a constant
+    column - e.g. a zero-bond fallback row where boo_1_0 is 0 instead of the
+    constant 1.0 - scaled to (0 - 1)/1e-6 = -1e6 and poisoned every prediction
+    in the batch.
+    """
+    from qtaim_embed.utils.tests import make_hetero_graph
+
+    graphs = [make_hetero_graph()[0] for _ in range(4)]
+    for g in graphs:
+        g["atom"].feat[:, 0] = 7.0  # constant column, like boo_1_0 = |Y00|
+    s = HeteroGraphStandardScalerIterative(features_tf=True, mean={}, std={})
+    s.update(graphs)  # unfinalized
+
+    merged = merge_scalers([s], features_tf=True, finalize_merged=True)
+    assert torch.isfinite(merged._std["atom"]).all()
+    assert merged._std["atom"][0] == 1.0  # constant -> scale 1.0, not epsilon
+
+    # an off-distribution value in the constant column stays O(1) after scaling
+    g = make_hetero_graph()[0]
+    g["atom"].feat[:, 0] = 7.0
+    g["atom"].feat[0, 0] = 0.0  # e.g. a zero-bond fallback row
+    out = merged([g])[0]
+    assert torch.isfinite(out["atom"].feat).all()
+    assert out["atom"].feat[:, 0].abs().max() <= 10.0
+
+
+def test_finalize_constant_feature_unit_std_guard():
+    """finalize() must also give constant columns std=1.0."""
+    from qtaim_embed.utils.tests import make_hetero_graph
+
+    graphs = [make_hetero_graph()[0] for _ in range(4)]
+    for g in graphs:
+        g["atom"].feat[:, 0] = 7.0  # constant column, like boo_1_0 = |Y00|
+    s = HeteroGraphStandardScalerIterative(features_tf=True, mean={}, std={})
+    s.update(graphs)
+    s.finalize()
+    assert s._std["atom"][0] == 1.0
+
+    # an off-distribution value in the constant column stays O(1) after scaling
+    g = make_hetero_graph()[0]
+    g["atom"].feat[:, 0] = 7.0
+    g["atom"].feat[0, 0] = 0.0
+    out = s([g])[0]
+    assert out["atom"].feat[:, 0].abs().max() <= 10.0
+
+

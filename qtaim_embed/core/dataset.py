@@ -1453,10 +1453,58 @@ class LMDBMoleculeDataset(LMDBBaseDataset):
         super(LMDBMoleculeDataset, self).__init__(config=config, transform=transform)
         if not self.path.is_file():
             self.single_file = False
+            self._check_pos_schema_homogeneity()
 
         elif self.path.is_file():
             # self.env = self.env
             self.single_file = True
+
+    def _first_graph_has_pos(self, env) -> Optional[bool]:
+        """Whether a shard's first graph carries atom.pos. None if the shard
+        holds no sample records (sample keys are decimal strings; metadata
+        keys are not). Uses a cursor so shards whose indices do not start at
+        0 (global or offset indexing) are still checked."""
+        raw = None
+        with env.begin() as txn:
+            for key, value in txn.cursor():
+                if key.isdigit():
+                    raw = value
+                    break
+        if raw is None:
+            return None
+        # Local import: data.lmdb imports Subset from this module at top level.
+        from qtaim_embed.data.lmdb import load_graph_from_serialized
+
+        obj = pickle.loads(raw)
+        graph = obj["molecule_graph"] if isinstance(obj, dict) else obj
+        if isinstance(graph, (bytes, bytearray)):
+            graph = load_graph_from_serialized(graph)
+        return "pos" in graph["atom"]
+
+    def _check_pos_schema_homogeneity(self) -> None:
+        """Fail fast on mixed pre/post-pos graph schemas in one directory.
+
+        Graphs built before atom.pos/atom.z existed cannot be batched with
+        graphs built after: Batch.from_data_list raises KeyError when a new
+        graph leads the batch and silently drops pos/z when an old graph
+        does. One graph per shard is enough because each shard is written by
+        a single converter run with a single schema.
+        """
+        with_pos, without_pos = [], []
+        for db_path, env in zip(self._db_paths, self.envs):
+            has = self._first_graph_has_pos(env)
+            if has is None:
+                continue
+            (with_pos if has else without_pos).append(str(db_path))
+        if with_pos and without_pos:
+            raise RuntimeError(
+                f"Mixed graph schemas in '{self.path}': {len(with_pos)} "
+                f"shard(s) carry atom.pos/atom.z and {len(without_pos)} do "
+                f"not (with: {with_pos[0]}; without: {without_pos[0]}). "
+                "These cannot be batched together. Rebuild the older shards "
+                "or patch them with qtaim_generator's add_pos_z_to_graphs "
+                "helper."
+            )
 
     @property
     def allowed_charges(self) -> Any:
@@ -1541,31 +1589,55 @@ class Subset(Dataset):
 
 
 class SubsetLMDB(Dataset):
+    """A view over a subset of an LMDB-backed dataset.
+
+    Every attribute other than the sequence protocol is delegated to the
+    wrapped dataset, so a subset is a drop-in replacement anywhere the
+    datamodules and training scripts read dataset metadata
+    (``feature_size``, ``feature_names``, ``target_dict``, the LMDB metadata
+    properties, label scalers). Delegating rather than copying also keeps the
+    LMDB properties lazy: they read from the env on access, and eagerly
+    reading them here would open transactions in the parent process that the
+    per-worker env init is designed to avoid.
+    """
+
     def __init__(self, dataset: Any, indices: Sequence[int]):
-        self.dtype = dataset.dtype
         self.dataset = dataset
-        self.indices = indices
+        self.indices = list(indices)
 
-        self.feature_size = dataset.feature_size
-        self.feature_names = dataset.feature_names
+    @classmethod
+    def random(
+        cls,
+        dataset: Any,
+        frac: Optional[float] = None,
+        n: Optional[int] = None,
+        seed: int = 0,
+    ) -> "SubsetLMDB":
+        """Seeded random subset of ``dataset``.
 
-        self.element_set = dataset.element_set
-        self.log_scale_features = dataset.log_scale_features
-        self.allowed_charges = dataset.allowed_charges
-        self.allowed_spins = dataset.allowed_spins
-        self.allowed_ring_size = dataset.allowed_ring_size
-        self.target_dict = dataset.target_dict
-        self.extra_dataset_info = dataset.extra_dataset_info
+        The same (len(dataset), frac/n, seed) always yields the same indices,
+        so every sweep trial sees identical data. Indices are returned sorted:
+        the DataLoader shuffles anyway, and sequential keys read far better
+        from LMDB than a scattered permutation.
+        """
+        total = len(dataset)
+        if (frac is None) == (n is None):
+            raise ValueError("pass exactly one of frac or n")
+        if frac is not None:
+            if not 0.0 < frac <= 1.0:
+                raise ValueError(f"frac must be in (0, 1] but got {frac}")
+            n = int(round(total * frac))
+        n = max(1, min(int(n), total))
+        indices = np.sort(np.random.default_rng(seed).permutation(total)[:n])
+        return cls(dataset, indices.tolist())
 
-        self.graphs = dataset.graphs
-
-    @property
-    def feature_size(self) -> Any:
-        return self._feature_size
-
-    @property
-    def feature_name(self) -> Any:
-        return self._feature_name
+    def __getattr__(self, name: str) -> Any:
+        # Only reached when the attribute is not found on the subset itself.
+        try:
+            dataset = self.__dict__["dataset"]
+        except KeyError:  # during unpickling, before __init__ has run
+            raise AttributeError(name) from None
+        return getattr(dataset, name)
 
     def __getitem__(self, idx: int) -> Any:
         return self.dataset[self.indices[idx]]

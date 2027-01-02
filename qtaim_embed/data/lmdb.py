@@ -29,14 +29,68 @@ def _safe_map_size(lmdb_path: str, desired: int = _DEFAULT_MAP_SIZE) -> int:
 
 
 
-def TransformMol(data_object):
+_FLOAT_DTYPES = {
+    "float16": torch.float16,
+    "float32": torch.float32,
+    "float64": torch.float64,
+    "bfloat16": torch.bfloat16,
+}
+
+
+def _resolve_dtype(dtype):
+    """Accept a torch.dtype or a string name; return a torch.dtype (or None)."""
+    if dtype is None or isinstance(dtype, torch.dtype):
+        return dtype
+    try:
+        return _FLOAT_DTYPES[dtype]
+    except KeyError:
+        raise ValueError(
+            f"Unknown float dtype {dtype!r}; expected one of "
+            f"{sorted(_FLOAT_DTYPES)} or a torch.dtype."
+        )
+
+
+_CAST_KEYS = ("feat", "labels")
+
+
+def _cast_graph_floats(graph, dtype):
+    """Cast `feat` and `labels` on every store to dtype.
+
+    `feat` is what the model embedding consumes (base_gcn reads
+    ``batch_graph[ntype].feat``); `labels` is what the loss and torchmetrics
+    consume. Positions and edge_index are left alone. A dtype of None
+    disables casting.
+
+    The scaler stores mean/std as float64, so scaled graphs carry float64
+    `feat` and `labels`; without this cast `feat` collides with float32/bf16
+    weights at the first linear and float64 `labels` fail in
+    ``F.mse_loss`` against float32 predictions (they also double the label
+    bytes moved per batch). Labels are never cast below float32: a bf16 or
+    fp16 feature dtype keeps regression targets (and the loss and metrics
+    computed against them) at full precision.
+    """
+    if dtype is None:
+        return graph
+    label_dtype = torch.promote_types(dtype, torch.float32)
+    for store in (*graph.node_stores, *graph.edge_stores):
+        for key in _CAST_KEYS:
+            if key in store:
+                t = store[key]
+                if torch.is_tensor(t) and t.is_floating_point():
+                    store[key] = t.to(dtype if key == "feat" else label_dtype)
+    return graph
+
+
+def TransformMol(data_object, dtype=torch.float32):
     serialized_graph = data_object["molecule_graph"]
+    dtype = _resolve_dtype(dtype)
     # check if serialized_graph is already a PyG HeteroData or if it is bytes
     if isinstance(serialized_graph, HeteroData):
+        _cast_graph_floats(serialized_graph, dtype)
         return data_object
 
     graph = load_graph_from_serialized(serialized_graph)
-    return graph
+    return _cast_graph_floats(graph, dtype)
 
 
 def serialize_graph(graph, ret=True):

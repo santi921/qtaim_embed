@@ -1,4 +1,7 @@
 import pandas as pd
+import pytest
+import torch
+
 from qtaim_embed.utils.grapher import get_grapher
 from qtaim_embed.data.molwrapper import mol_wrappers_from_df
 from qtaim_embed.utils.tests import get_data, get_data_spin_charge
@@ -546,3 +549,75 @@ class TestRBFFeaturizerIntegration:
             f"Expected shape (1, {expected_width}), got {bond_feat_tensor.shape}"
         )
         assert not torch.any(torch.isnan(bond_feat_tensor))
+
+
+class TestZeroBondFallbackWidth:
+    """Zero-bond molecules must get the same bond-feat width as bonded ones.
+
+    The fallback row width is computed independently of the per-bond path;
+    a mismatch (e.g. the old hardcoded ring-block size) poisons a dataset
+    with rows the scaler cannot broadcast against.
+    """
+
+    def _featurize(
+        self, bonds: list[tuple[int, int]]
+    ) -> tuple[torch.Tensor, list[str]]:
+        from qtaim_embed.core.molwrapper import (
+            create_wrapper_mol_from_atoms_and_bonds,
+        )
+        from qtaim_embed.data.featurizer import BondAsNodeGraphFeaturizerGeneral
+
+        mol = create_wrapper_mol_from_atoms_and_bonds(
+            species=["O", "H"],
+            coords=[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+            bonds=bonds,
+            bond_features={b: {"rho": 0.3, "odd_boo_name": 1.5} for b in bonds},
+        )
+        # all five width terms: ring block, bond_length, boo, rbf, scalars
+        # (one scalar deliberately contains "boo_" without the prefix)
+        featurizer = BondAsNodeGraphFeaturizerGeneral(
+            selected_keys=["rbf_gaussian_50", "boo_1", "bond_length", "rho", "odd_boo_name"],
+            allowed_ring_size=[3, 4, 5, 6, 7, 8],
+        )
+        feat_dict, names = featurizer(mol)
+        return feat_dict["feat"], names
+
+    def test_zero_bond_width_matches_bonded(self):
+        feats_bonded, names = self._featurize([(0, 1)])
+        feats_empty, names_empty = self._featurize([])
+        assert feats_bonded.shape[1] == len(names)
+        assert feats_empty.shape[1] == feats_bonded.shape[1]
+        assert names_empty == names
+
+    def test_zero_bond_fallback_boo_l0_matches_real_bonds(self):
+        """boo_1_0 (|Y00|) is identically 1.0 for every real bond, so the
+        fallback row must carry 1.0 there too - a 0 in a column the scaler
+        sees as constant scaled to (0-1)/eps = -1e6 and poisoned predictions
+        for any batch containing a zero-bond molecule."""
+        feats_bonded, names = self._featurize([(0, 1)])
+        feats_empty, _ = self._featurize([])
+        col = names.index("boo_1_0")
+        assert feats_bonded[0, col] == 1.0
+        assert feats_empty[0, col] == 1.0
+
+    def test_substring_keys_stay_scalar_and_names_do_not_accumulate(self):
+        feats, names = self._featurize([(0, 1)])
+        assert names[-2:] == ["rho", "odd_boo_name"]
+        assert feats[0, names.index("bond_length")] == pytest.approx(5.0)
+        assert feats[0, names.index("odd_boo_name")] == pytest.approx(1.5)
+        from qtaim_embed.data.featurizer import BondAsNodeGraphFeaturizerGeneral
+
+        f = BondAsNodeGraphFeaturizerGeneral(selected_keys=None, allowed_ring_size=[])
+        assert f.selected_keys == []
+
+    def test_duplicate_expanding_keys_raise(self):
+        from qtaim_embed.core.molwrapper import create_wrapper_mol_from_atoms_and_bonds
+        from qtaim_embed.data.featurizer import BondAsNodeGraphFeaturizerGeneral
+
+        mol = create_wrapper_mol_from_atoms_and_bonds(
+            species=["O", "H"], coords=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            bonds=[(0, 1)], bond_features={(0, 1): {}},
+        )
+        for keys in (["boo_1", "boo_2"], ["rbf_bessel_10", "rbf_gaussian_10"], ["rbf_cutoff"]):
+            with pytest.raises(ValueError):
+                BondAsNodeGraphFeaturizerGeneral(selected_keys=keys, allowed_ring_size=[])(mol)
