@@ -17,8 +17,9 @@ import torch
 from pytorch_lightning.callbacks import ModelCheckpoint
 
 from qtaim_embed.core.datamodule import QTAIMNodeTaskDataModule
+from qtaim_embed.models.metrics import EpochLoss
 from qtaim_embed.models.utils import load_node_level_model_from_config
-from qtaim_embed.utils.training import best_ckpt_path
+from qtaim_embed.utils.training import best_ckpt_path, sync_layer_order_with_checkpoint
 
 MODES = ("m_train", "m_val", "m_test")
 
@@ -86,6 +87,116 @@ class TestLossMetricWiring:
         # the bug this replaces: the bare key held only the final batch
         if len(set(l for l, _ in seen)) > 1:
             assert logged != pytest.approx(seen[-1][0], rel=1e-6)
+
+
+    def test_a_nan_batch_reaches_the_epoch_loss(self):
+        """One diverged batch must not be averaged away: monitors would see a finite val_loss."""
+        model, dm = _node_model_and_dm()
+        calls = []
+        original = model.compute_loss
+
+        def sometimes_nan(logits, labels):
+            calls.append(1)
+            out = original(logits, labels)
+            return out * float("nan") if len(calls) == 2 else out
+
+        model.compute_loss = sometimes_nan
+        trainer = pl.Trainer(
+            accelerator="cpu", logger=False, enable_checkpointing=False,
+            enable_progress_bar=False, max_epochs=1,
+        )
+        trainer.validate(model, dm, verbose=False)
+        assert len(calls) > 2, "need finite batches around the NaN one"
+        assert torch.isnan(trainer.callback_metrics["val_loss"])
+
+
+class TestEpochLoss:
+    def test_weighted_mean(self):
+        m = EpochLoss()
+        m.update(torch.tensor(1.0), weight=3)
+        m.update(torch.tensor(5.0), weight=1)
+        mean, weight = m.compute()
+        assert float(mean) == pytest.approx(2.0) and float(weight) == 4.0
+
+    def test_nan_and_inf_propagate(self):
+        for bad in (float("nan"), float("inf")):
+            m = EpochLoss()
+            m.update(torch.tensor(0.12), weight=64)
+            m.update(torch.tensor(bad), weight=64)
+            mean, weight = m.compute()
+            assert not torch.isfinite(mean) and float(weight) == 128.0
+
+    def test_empty_epoch_has_zero_weight(self):
+        with pytest.warns(UserWarning):
+            mean, weight = EpochLoss().compute()
+        assert float(weight) == 0.0
+
+    def test_unweighted_updates_and_reset(self):
+        m = EpochLoss()
+        m.update(torch.tensor(2.0))
+        m.update(torch.tensor(4.0))
+        assert float(m.compute()[0]) == pytest.approx(3.0)
+        m.reset()
+        m.update(torch.tensor(7.0))
+        assert float(m.compute()[0]) == pytest.approx(7.0)
+
+
+class TestLayerOrderFollowsCheckpoint:
+    """--test_only / --resume load only the state dict onto a model built from the config."""
+
+    @staticmethod
+    def _ckpt(tmp_path, hparams):
+        path = tmp_path / "m.ckpt"
+        torch.save({"hyper_parameters": hparams, "state_dict": {}}, path)
+        return str(path)
+
+    def test_checkpoint_without_the_key_was_trained_activation_first(self, tmp_path):
+        cfg = {}
+        sync_layer_order_with_checkpoint(cfg, self._ckpt(tmp_path, {"conv_fn": "ResidualBlock"}))
+        assert cfg["bn_before_activation"] is False
+
+    def test_checkpoint_value_wins_over_the_config(self, tmp_path, caplog):
+        cfg = {"bn_before_activation": True}
+        with caplog.at_level("WARNING"):
+            sync_layer_order_with_checkpoint(cfg, self._ckpt(tmp_path, {"bn_before_activation": False}))
+        assert cfg["bn_before_activation"] is False
+        assert "bn_before_activation" in caplog.text
+        cfg = {}
+        sync_layer_order_with_checkpoint(cfg, self._ckpt(tmp_path, {"bn_before_activation": True}))
+        assert cfg["bn_before_activation"] is True
+
+    def test_no_checkpoint_leaves_the_config_alone(self):
+        cfg = {}
+        sync_layer_order_with_checkpoint(cfg, None)
+        assert cfg == {}
+
+    @pytest.mark.parametrize("keyword", ["last", "best", "hpc"])
+    def test_trainer_keywords_are_left_to_the_trainer(self, keyword, caplog):
+        """--resume last is resolved by Lightning after the model is built; it must not crash here."""
+        cfg = {"bn_before_activation": True}
+        with caplog.at_level("WARNING"):
+            sync_layer_order_with_checkpoint(cfg, keyword)
+        assert cfg == {"bn_before_activation": True}
+        assert keyword in caplog.text
+
+    @pytest.mark.parametrize("script", ["train_qtaim_node", "train_qtaim_graph", "train_qtaim_graph_classifier"])
+    def test_scripts_sync_before_building_the_model(self, script):
+        src = importlib.import_module(f"qtaim_embed.scripts.train.{script}")
+        text = open(src.__file__).read()
+        sync = text.index('sync_layer_order_with_checkpoint(config["model"]')
+        assert sync < text.index("_model_from_config(config")
+
+
+def test_pickle_datamodule_defaults_num_workers():
+    """Configs that relied on the old --num_workers CLI default carry no dataset.num_workers."""
+    from test_node_models import TestNodePred
+
+    cfg = deepcopy(TestNodePred.config_base)
+    cfg["dataset"].pop("num_workers", None)
+    dm = QTAIMNodeTaskDataModule(config=cfg)
+    dm.setup(stage="fit")
+    assert dm.train_dataloader().num_workers == 1
+    assert dm.val_dataloader().num_workers == 1
 
 
 class TestBestCkptPath:

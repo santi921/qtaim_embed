@@ -297,7 +297,9 @@ def run_raw(cfg, dm, model, args) -> dict:
     def step(batch):
         opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=amp_dtype or torch.float32, enabled=amp_dtype is not None):
-            loss = model.training_step(batch, 0)
+            out = model.training_step(batch, 0)
+            # the graph models return {"loss": ...}, the node model the tensor itself
+            loss = out["loss"] if isinstance(out, dict) else out
         if scaler is not None:
             scaler.scale(loss).backward()
             if clip > 0:
@@ -378,6 +380,7 @@ def run_lightning(cfg, dm, model, args) -> dict:
             self._epoch_t = None
             self._epoch_batches = 0
             self._epoch_samples = 0
+            self._batches_seen = 0
 
         def on_train_epoch_start(self, trainer, pl_module):
             self._epoch_t = time.perf_counter()
@@ -391,7 +394,10 @@ def run_lightning(cfg, dm, model, args) -> dict:
             n = _num_graphs(batch[0])
             self._epoch_batches += 1
             self._epoch_samples += n
-            if trainer.global_step > self.warmup_steps and trainer.current_epoch >= self.warmup_epochs:
+            # batches, not trainer.global_step: that counts optimizer steps, so
+            # with accumulate_grad_batches = k the warmup would last k times longer
+            self._batches_seen += 1
+            if self._batches_seen > self.warmup_steps and trainer.current_epoch >= self.warmup_epochs:
                 self.step_times.append(time.perf_counter() - self._t)
                 self.step_samples.append(n)
 
@@ -471,6 +477,7 @@ def measure_data_path(dm, batch_size: int, n_batches: int = 10, n_reads: int = 2
 
     ds = dm.train_dataset
     rng = np.random.default_rng(0)
+    n_reads = min(n_reads, len(ds))
     idx = rng.choice(len(ds), n_reads, replace=False)
     t0 = time.perf_counter()
     graphs = [ds[int(i)] for i in idx]

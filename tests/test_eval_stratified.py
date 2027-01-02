@@ -16,8 +16,6 @@ from qtaim_embed.scripts.eval.eval_stratified import (
 )
 from qtaim_embed.utils.data import get_default_node_level_config
 
-FIXTURE = "./data/lmdb_node/test/molecule.lmdb"
-
 
 class TestGroupKey:
     """OMol4M names are "__"-delimited; splitting on the first non-alpha run
@@ -76,12 +74,12 @@ def test_atom_targets_ignores_none_padding():
     assert _atom_targets({"atom": ["a", "b"], "bond": [None], "global": [None]}) == ["a", "b"]
 
 
-def _atom_only_checkpoint(tmp_path):
+def _atom_only_checkpoint(tmp_path, lmdb_node_dir):
     config = get_default_node_level_config()
     config["dataset"] = {
-        "train_lmdb": "./data/lmdb_node/train/",
-        "val_lmdb": "./data/lmdb_node/train/",
-        "test_lmdb": "./data/lmdb_node/test/",
+        "train_lmdb": f"{lmdb_node_dir}/train/",
+        "val_lmdb": f"{lmdb_node_dir}/train/",
+        "test_lmdb": f"{lmdb_node_dir}/test/",
     }
     config["optim"]["num_workers"] = 0
     atom_only = {"atom": ["extra_feat_atom_esp_total"], "bond": [], "global": []}
@@ -107,11 +105,11 @@ def _atom_only_checkpoint(tmp_path):
     return path
 
 
-def test_end_to_end_on_the_fixture(tmp_path):
+def test_end_to_end_on_the_fixture(tmp_path, lmdb_node_dir):
     """Every molecule lands in exactly one group and the stats are finite."""
-    ckpt = _atom_only_checkpoint(tmp_path)
+    ckpt = _atom_only_checkpoint(tmp_path, lmdb_node_dir)
     acc, targets = evaluate(
-        ckpt=ckpt, lmdb_src=FIXTURE, group_depth=1, batch_size=4,
+        ckpt=ckpt, lmdb_src=f"{lmdb_node_dir}/test/molecule.lmdb", group_depth=1, batch_size=4,
         device="cpu", limit=8,
     )
     assert targets == ["extra_feat_atom_esp_total"]

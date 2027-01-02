@@ -23,13 +23,13 @@ class _Tiny(pl.LightningModule):
         return torch.optim.SGD(self.parameters(), lr=self.lr)
 
 
-def _run(warmup_epochs, steps_per_epoch=4, epochs=3):
+def _run(warmup_epochs, steps_per_epoch=4, epochs=3, accumulate=1):
     ds = TensorDataset(torch.randn(steps_per_epoch, 2), torch.randn(steps_per_epoch, 1))
     model = _Tiny()
     trainer = pl.Trainer(
         max_epochs=epochs, accelerator="cpu", logger=False, enable_checkpointing=False,
         enable_progress_bar=False, enable_model_summary=False,
-        callbacks=[LinearWarmup(warmup_epochs)],
+        callbacks=[LinearWarmup(warmup_epochs)], accumulate_grad_batches=accumulate,
     )
     trainer.fit(model, DataLoader(ds, batch_size=1))
     return model.seen_lrs
@@ -49,6 +49,17 @@ class TestLinearWarmup:
         lrs = _run(warmup_epochs=0, steps_per_epoch=3, epochs=1)
         assert lrs == pytest.approx([0.1, 0.1, 0.1])
 
+    def test_accumulation_does_not_stretch_the_warmup(self):
+        """global_step advances once per accumulated group, so the ramp counts groups."""
+        lrs = _run(warmup_epochs=1, steps_per_epoch=8, epochs=2, accumulate=4)
+        assert lrs[:8] == pytest.approx([0.05] * 4 + [0.1] * 4)
+        assert lrs[8:] == pytest.approx([0.1] * 8)
+
+    def test_accumulation_with_a_partial_last_group(self):
+        """6 batches at accumulation 4 are 2 optimizer steps: the short tail steps too."""
+        lrs = _run(warmup_epochs=1, steps_per_epoch=6, epochs=2, accumulate=4)
+        assert lrs[:6] == pytest.approx([0.05] * 4 + [0.1] * 2)
+        assert lrs[6:] == pytest.approx([0.1] * 6)
 
     def test_resume_mid_warmup_keeps_base_lr(self, tmp_path):
         ds = TensorDataset(torch.randn(4, 2), torch.randn(4, 1))

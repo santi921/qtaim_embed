@@ -14,7 +14,7 @@ from pytorch_lightning.callbacks import (
     EarlyStopping,
     ModelCheckpoint,
 )
-from qtaim_embed.utils.training import best_ckpt_path, build_trainer
+from qtaim_embed.utils.training import best_ckpt_path, build_trainer, sync_layer_order_with_checkpoint
 from qtaim_embed.core.datamodule import QTAIMGraphTaskDataModule, LMDBDataModule
 from qtaim_embed.models.utils import LogParameters, load_graph_level_model_from_config
 from qtaim_embed.utils.data import get_default_graph_level_config
@@ -133,6 +133,7 @@ def main(argv=None):
 
     logger.info("config_settings")
 
+    sync_layer_order_with_checkpoint(config["model"], args.test_only)
     model = load_graph_level_model_from_config(config["model"])
     logger.info("Model constructed")
 

@@ -81,23 +81,23 @@ def main(argv: Optional[List[str]] = None) -> None:
     model = load_bond_model_from_config(config["model"])
 
     loggers = [TensorBoardLogger(config["dataset"]["log_save_dir"], name="bond_logs")]
-    run = None
+    logger_wb = None
     if not args.no_wandb:
-        import wandb
         from pytorch_lightning.loggers import WandbLogger
 
-        run = wandb.init(project=args.project_name, entity=args.wandb_entity)
-        loggers.append(WandbLogger(project=args.project_name, name="bond", entity=args.wandb_entity))
-        run.config.update(config["dataset"], allow_val_change=True)
-        run.config.update(config["model"], allow_val_change=True)
-        run.config.update(config["optim"], allow_val_change=True)
+        # no explicit W&B init here: under DDP every rank runs main(), and a bare init
+        # starts one W&B run per rank. WandbLogger creates the run on rank 0 only.
+        logger_wb = WandbLogger(project=args.project_name, name="bond", entity=args.wandb_entity)
+        loggers.append(logger_wb)
 
     trainer = build_trainer(config, loggers, bond_callbacks(config), accelerator=args.accelerator)
+    if logger_wb is not None:
+        logger_wb.log_hyperparams({**config["dataset"], **config["model"], **config["optim"]})
     trainer.fit(model, dm)
     if config["dataset"].get("test_lmdb") is not None:
         trainer.test(model, dm, ckpt_path=best_ckpt_path(trainer), weights_only=False)
-    if run is not None:
-        run.finish()
+    if logger_wb is not None:
+        logger_wb.experiment.finish()
 
 
 if __name__ == "__main__":

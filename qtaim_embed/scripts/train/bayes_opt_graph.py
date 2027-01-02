@@ -14,7 +14,11 @@ from pytorch_lightning.callbacks import (
     EarlyStopping,
     ModelCheckpoint,
 )
-from qtaim_embed.utils.training import best_ckpt_path, build_trainer
+from qtaim_embed.utils.training import (
+    SWEEP_MODEL_KEYS, best_ckpt_path, build_trainer,
+    forward_sweep_dataset_options, forward_sweep_options,
+)
+from qtaim_embed.models.encoders import ENCODER_DEFAULTS
 from qtaim_embed.core.datamodule import QTAIMGraphTaskDataModule, LMDBDataModule
 from qtaim_embed.models.utils import load_graph_level_model_from_config
 
@@ -76,6 +80,7 @@ class TrainingObject:
                     "test_lmdb"
                 ]["values"][0]
 
+            forward_sweep_dataset_options(self.sweep_config["parameters"], dm_config["dataset"])
             self.dm = LMDBDataModule(config=dm_config)
 
         else:
@@ -268,6 +273,12 @@ class TrainingObject:
 
             # make helper to convert from old config to new config
 
+            # optional settings outside the required key lists above (see utils/training.py)
+            forward_sweep_options(
+                init_config, config,
+                model_keys=(*ENCODER_DEFAULTS, *SWEEP_MODEL_KEYS),
+                data_config=self.dm.config if self.lmdbs else None,
+            )
             model = self.make_model(config)
             # log dataset
             wandb.log({"dataset": self.dataset_loc})

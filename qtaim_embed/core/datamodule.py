@@ -1,7 +1,10 @@
+import hashlib
 import logging
 import os
 from pathlib import Path
 from functools import partial
+from typing import Optional
+
 import pytorch_lightning as pl
 import torch
 from qtaim_embed.data.dataloader import (
@@ -165,7 +168,7 @@ class QTAIMLinkTaskDataModule(pl.LightningDataModule):
         dl = DataLoaderLinkTaskHeterograph(
             self.train_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
         if self.node_len is None:
@@ -177,7 +180,7 @@ class QTAIMLinkTaskDataModule(pl.LightningDataModule):
         dl = DataLoaderLinkTaskHeterograph(
             self.val_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -190,7 +193,7 @@ class QTAIMLinkTaskDataModule(pl.LightningDataModule):
         dl = DataLoaderLinkTaskHeterograph(
             self.test_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -326,7 +329,7 @@ class QTAIMNodeTaskDataModule(pl.LightningDataModule):
         return DataLoaderMoleculeNodeTask(
             self.train_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -334,7 +337,7 @@ class QTAIMNodeTaskDataModule(pl.LightningDataModule):
         return DataLoaderMoleculeNodeTask(
             self.val_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -342,7 +345,7 @@ class QTAIMNodeTaskDataModule(pl.LightningDataModule):
         return DataLoaderMoleculeNodeTask(
             self.test_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -484,7 +487,7 @@ class QTAIMGraphTaskDataModule(pl.LightningDataModule):
             dataset=self.train_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
             shuffle=True,
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -493,7 +496,7 @@ class QTAIMGraphTaskDataModule(pl.LightningDataModule):
             dataset=self.val_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
             shuffle=False,
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -502,7 +505,7 @@ class QTAIMGraphTaskDataModule(pl.LightningDataModule):
             dataset=self.test_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
             shuffle=False,
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -634,7 +637,7 @@ class QTAIMGraphTaskClassifyDataModule(pl.LightningDataModule):
             dataset=self.train_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
             shuffle=True,
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -643,7 +646,7 @@ class QTAIMGraphTaskClassifyDataModule(pl.LightningDataModule):
             dataset=self.val_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
             shuffle=False,
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -652,7 +655,7 @@ class QTAIMGraphTaskClassifyDataModule(pl.LightningDataModule):
             dataset=self.test_dataset,
             batch_size=self.config["dataset"]["train_batch_size"],
             shuffle=False,
-            num_workers=self.config["dataset"]["num_workers"],
+            num_workers=self.config["dataset"].get("num_workers", 1),
             transforms=self.transforms,
         )
 
@@ -663,6 +666,25 @@ def _resolve_lmdb_path(base_path: str) -> str:
     if os.path.exists(check_file):
         return check_file
     return base_path
+
+
+def size_cache_path(
+    lmdb_loc: str, cache_dir: Optional[str] = None, subset_frac: Optional[float] = None, subset_seed: int = 0
+) -> Path:
+    """Where the bucketing sampler caches the per-graph sizes of one LMDB.
+
+    The name carries a digest of the resolved LMDB path. The parent directory
+    name alone is not unique: train/merged/merged.lmdb and val/merged/merged.lmdb
+    share it (and so would share one file in bucket_cache_dir), as do several
+    single-file LMDBs in one directory. A subset has different sizes than the
+    full LMDB, so it gets its own cache.
+    """
+    src = Path(lmdb_loc)
+    base = src.parent if src.is_file() else src
+    tag = f"{base.name}_{hashlib.sha1(str(src.resolve()).encode()).hexdigest()[:10]}"
+    if subset_frac is not None and subset_frac < 1.0:
+        tag = f"{tag}_sub{subset_frac:g}s{subset_seed}"
+    return (Path(cache_dir) if cache_dir else base) / f".qtaim_sizes_{tag}.npz"
 
 
 class LMDBDataModule(pl.LightningDataModule):
@@ -772,16 +794,13 @@ class LMDBDataModule(pl.LightningDataModule):
         """
         from qtaim_embed.data.bucketing import BucketBatchSampler, graph_sizes
 
-        grid = int(self.config["dataset"].get("bucket_grid", self.config["model"].get("dense_grid", 16)))
-        cache_dir = self.config["dataset"].get("bucket_cache_dir")
+        grid = int(self.config["dataset"].get("bucket_grid", self.config.get("model", {}).get("dense_grid", 16)))
         base = Path(lmdb_loc)
         base = base.parent if base.is_file() else base
-        # a subset has different sizes than the full LMDB, so it needs its own cache
-        frac = self.config["dataset"].get("subset_frac")
-        tag = base.name
-        if frac is not None and frac < 1.0:
-            tag = f"{tag}_sub{frac:g}s{self.config['dataset'].get('subset_seed', 0)}"
-        cache = (Path(cache_dir) if cache_dir else base) / f".qtaim_sizes_{tag}.npz"
+        cache = size_cache_path(
+            lmdb_loc, self.config["dataset"].get("bucket_cache_dir"),
+            self.config["dataset"].get("subset_frac"), self.config["dataset"].get("subset_seed", 0),
+        )
         rank, world_size = 0, 1
         distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
         if distributed:
@@ -798,9 +817,14 @@ class LMDBDataModule(pl.LightningDataModule):
             drop_last=shuffle and self.config["dataset"].get("bucket_drop_last", True),
             rank=rank, world_size=world_size,
         )
-        logger.info("bucketing %s: %d shape classes, padding waste %.1f %%, %d batches/epoch (rank %d of %d)",
+        logger.info("bucketing %s: %d shape classes, padding waste %.1f %%, %d batches/epoch (rank %d of %d), "
+                    "%d of %d graphs dropped per epoch",
                     base.name, len(sampler.classes), 100 * sampler.padding_waste(), len(sampler),
-                    rank, world_size)
+                    rank, world_size, sampler.dropped_per_epoch(), len(atoms))
+        if sampler.drop_last and len(sampler) == 0:
+            logger.warning("bucketing %s: %d graphs are fewer than one batch of %d, so the loader is empty; "
+                           "lower optim.train_batch_size or set dataset.bucket_drop_last to false",
+                           base.name, len(atoms), sampler.batch_size)
         return sampler
 
     def _loader(self, dataset, lmdb_loc, shuffle, **extra):
@@ -865,7 +889,8 @@ class LMDBLinkDataModule(LMDBDataModule):
         optim = self.config["optim"]
         return DataLoaderLinkLMDB(
             dataset=dataset,
-            transforms=self.transforms,
+            # edge dropout is a train-time augmentation: val/test score the stored graphs
+            transforms=self.transforms if shuffle else None,
             batch_size=optim["train_batch_size"],
             shuffle=shuffle,
             num_workers=optim["num_workers"],
@@ -900,13 +925,17 @@ class LMDBBondDataModule(LMDBDataModule):
             "LMDBBondDataModule needs dataset.val_lmdb: the decision threshold is calibrated on validation"
         )
         super().__init__(config)
+        if self.transforms is not None:
+            raise ValueError(
+                "dataset.edge_dropout cannot be used with the bond classifier: it removes bond "
+                "nodes, and those are the labels (dropped bonds would be scored as negatives)"
+            )
 
     def _loader(self, dataset, shuffle):
         optim = self.config["optim"]
         num_workers = optim.get("num_workers", 0)
         return DataLoaderLMDB(
             dataset=dataset,
-            transforms=self.transforms,
             with_labels=False,
             batch_size=optim["train_batch_size"],
             shuffle=shuffle,

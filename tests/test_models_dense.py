@@ -58,6 +58,19 @@ def test_graph_model_dense_matches_reference():
         assert torch.allclose(dense(b, dict(feats)), ref(b, dict(feats)), atol=1e-5)
 
 
+def test_classifier_dense_matches_reference():
+    """convert_model_to_dense must not pass `compiled` to a model that has no such option."""
+    ref = GCNGraphPredClassifier(conv_fn="ResidualBlock", batch_norm=False, target_dict={"global": ["c"]},
+                                 global_pooling="SumPoolingThenCat", fc_layer_size=[8], fc_batch_norm=False,
+                                 pooling_ntypes=["atom", "bond", "global"], loss_fn="cross_entropy", **COMMON)
+    dense = convert_model_to_dense(ref)
+    assert dense.hparams.conv_fn == "ResidualBlockDense"
+    b, feats = _batch()
+    ref.eval(); dense.eval()
+    with torch.no_grad():
+        assert torch.allclose(dense(b, dict(feats)), ref(b, dict(feats)), atol=1e-5)
+
+
 def test_classifier_dense_constructs_and_runs():
     m = GCNGraphPredClassifier(conv_fn="ResidualBlockDense", batch_norm=False, target_dict={"global": ["c"]},
                                global_pooling="SumPoolingThenCat", fc_layer_size=[8], fc_batch_norm=False,

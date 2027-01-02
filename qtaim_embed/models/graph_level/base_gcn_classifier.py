@@ -36,6 +36,7 @@ from qtaim_embed.models.layers import (
 )
 from qtaim_embed.models.encoders import attach_encoder, check_encoder_hparams, encode_atom_inputs
 from qtaim_embed.models.layers_dense import DenseHeteroBatch, DenseResidualBlock, to_dense_hetero
+from qtaim_embed.models.metrics import EpochLoss
 from qtaim_embed.models.optim import build_adam
 
 
@@ -493,7 +494,7 @@ class GCNGraphPredClassifier(pl.LightningModule):
         # batch. This metric is all-reduced inside the epoch-end hook and
         # overrides that key, so the monitors see the whole validation set.
         self.loss_metrics = torch.nn.ModuleDict(
-            {f"m_{m}": torchmetrics.MeanMetric() for m in ("train", "val", "test")}
+            {f"m_{m}": EpochLoss() for m in ("train", "val", "test")}
         )
 
     def _dense_conv_stack(self, graph, feats):
@@ -737,9 +738,11 @@ class GCNGraphPredClassifier(pl.LightningModule):
         Overrides the rank-local per-step `{mode}_loss` with the all-reduced
         mean. compute() is a collective, so every rank must reach it.
         """
-        loss = self.loss_metrics[f"m_{mode}"].compute()
+        loss, weight = self.loss_metrics[f"m_{mode}"].compute()
         self.loss_metrics[f"m_{mode}"].reset()
-        if torch.isfinite(loss):
+        # weight > 0: the epoch saw data. A non-finite loss is logged as well, so
+        # a diverged epoch replaces the rank-local value instead of hiding behind it
+        if weight > 0:
             self.log(f"{mode}_loss", loss, prog_bar=True, sync_dist=False)
 
     def update_metrics(self, pred, target, mode):

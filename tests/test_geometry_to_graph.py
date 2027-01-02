@@ -442,3 +442,35 @@ class TestIntegration:
         assert final_graph["bond"].num_nodes == 2
 
 
+
+
+class TestEncoderGeometry:
+    """The 3D encoders read atom.pos / atom.z; FullPredictor feeds them these graphs."""
+
+    coords = np.array([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+    elements = ["O", "H", "H"]
+
+    def test_graph_carries_positions_and_atomic_numbers(self):
+        graph = GeometryToGraph(distance_cutoff=1.2)(self.coords, self.elements)
+        atom = graph["atom"]
+        assert atom.pos.dtype == torch.float32 and tuple(atom.pos.shape) == (3, 3)
+        assert torch.allclose(atom.pos, torch.tensor(self.coords, dtype=torch.float32))
+        assert atom.z.dtype == torch.long and atom.z.tolist() == [8, 1, 1]
+
+    def test_unknown_symbol_maps_to_zero(self):
+        graph = GeometryToGraph(distance_cutoff=1.2)(self.coords, ["O", "H", "Xx"])
+        assert graph["atom"].z.tolist() == [8, 1, 0]
+
+    def test_topology_update_keeps_them(self):
+        old = GeometryToGraph(distance_cutoff=1.2)(self.coords, self.elements)
+        new = update_graph_topology(old, [(0, 1)])
+        assert torch.equal(new["atom"].pos, old["atom"].pos)
+        assert torch.equal(new["atom"].z, old["atom"].z)
+
+    def test_schnet_encoder_runs_on_the_graph(self):
+        from qtaim_embed.models.encoders.schnet_encoder import SchNetEncoder
+
+        graph = GeometryToGraph(distance_cutoff=1.2)(self.coords, self.elements)
+        encoder = SchNetEncoder(hidden_channels=8, num_interactions=1, num_gaussians=10, cutoff=5.0)
+        out = encoder(graph["atom"].pos, graph["atom"].z, None)
+        assert tuple(out.shape) == (3, 8)

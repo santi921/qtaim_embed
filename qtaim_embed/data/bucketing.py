@@ -12,7 +12,9 @@ Shape classes smaller than `min_class_fraction * batch_size` graphs are merged
 into the next larger class so the epoch is not dominated by ragged
 mini-batches; a batch drawn from a merged class pads to the maximum of the
 graphs it contains, which is at most the elementwise maximum of the merged
-shapes.
+shapes. With `drop_last` the threshold is one full batch: a smaller class would
+yield no batch in any epoch and its graphs would never be trained on, whereas a
+class of at least one batch only loses a different random remainder each epoch.
 
 Distributed training: pass `rank` and `world_size` and every rank yields a
 disjoint, equally sized slice of the epoch's batches (Lightning must then run
@@ -78,6 +80,8 @@ class BucketBatchSampler(Sampler[List[int]]):
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.epoch = 0
+        if drop_last:
+            min_class_fraction = max(min_class_fraction, 1.0)
         self.classes, self._class_of_shape = self._build_classes(min_class_fraction)
 
     def _build_classes(
@@ -139,6 +143,12 @@ class BucketBatchSampler(Sampler[List[int]]):
             actual += int(self.atom_counts[idx].sum() + self.bond_counts[idx].sum())
             padded += len(idx) * (na + nb)
         return 1.0 - actual / padded
+
+    def dropped_per_epoch(self) -> int:
+        """Graphs left out of each epoch by `drop_last`, before rank sharding."""
+        if not self.drop_last:
+            return 0
+        return sum(len(idx) % self.batch_size for _, idx in self.classes)
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch

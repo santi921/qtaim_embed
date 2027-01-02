@@ -19,16 +19,15 @@ import csv
 import json
 import logging
 import os
-from collections import defaultdict
 from functools import partial
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 from torch_geometric.data import Batch
 
 from qtaim_embed.core.datamodule import _resolve_lmdb_path
 from qtaim_embed.core.dataset import LMDBMoleculeDataset
-from qtaim_embed.data.bonds import bond_pairs_from_heterograph, candidate_labels, candidate_recall
+from qtaim_embed.data.bonds import bond_pairs_from_heterograph, candidate_labels
 from qtaim_embed.data.lmdb import TransformMol
 from qtaim_embed.models.encoders.neighbors import RCOV, candidate_pairs
 from qtaim_embed.models.link_pred.baselines import (
@@ -47,10 +46,9 @@ def collect_pairs(
 ) -> dict:
     """Enumerate candidates at pool_max once; smaller pools are subsets."""
     n = len(dataset) if max_graphs is None else min(len(dataset), max_graphs)
-    d_all, r_all, zi_all, zj_all, y_all, gid_all = [], [], [], [], [], []
+    d_all, r_all, zi_all, zj_all, y_all, gid_all, bonds_all = [], [], [], [], [], [], []
     names: List[str] = []
     n_bonds, n_atoms = 0, 0
-    recall_miss: Dict[float, int] = defaultdict(int)
     for start in range(0, n, batch_size):
         graphs = [dataset[k] for k in range(start, min(start + batch_size, n))]
         b = Batch.from_data_list(graphs)
@@ -62,24 +60,36 @@ def collect_pairs(
         y = candidate_labels(i, j, pairs, N)
         d_all.append(d); r_all.append(r_ref); zi_all.append(atom.z[i]); zj_all.append(atom.z[j]); y_all.append(y)
         gid_all.append(atom.batch[i] + start)
+        # true bond paths per graph, in or out of the pool: the recall denominator
+        bonds_all.append(torch.bincount(atom.batch[pairs[:, 0]], minlength=len(graphs)))
         names.extend(getattr(g, "mol_name", str(start + k)) for k, g in enumerate(graphs))
         n_bonds += int(pairs.shape[0]); n_atoms += N
     out = {
         "d": torch.cat(d_all), "r_ref": torch.cat(r_all), "z_i": torch.cat(zi_all),
         "z_j": torch.cat(zj_all), "y": torch.cat(y_all), "gid": torch.cat(gid_all),
         "n_bonds": n_bonds, "n_atoms": n_atoms, "n_graphs": n, "names": names,
+        "bonds_per_graph": torch.cat(bonds_all),
     }
     return out
 
 
 def summarize(
-    pool: dict, multipliers: List[float], k_grid: torch.Tensor, mask: Optional[torch.Tensor] = None
+    pool: dict, multipliers: List[float], k_grid: torch.Tensor, graph_keep: Optional[torch.Tensor] = None
 ) -> Tuple[List[dict], dict]:
-    """Per-multiplier pool statistics and best distance rule, plus the per-element-pair rule."""
+    """Per-multiplier pool statistics and best distance rule, plus the per-element-pair rule.
+
+    `graph_keep` (bool per graph) restricts every number to those graphs.
+    candidate_recall is over all true bond paths of the kept graphs, including
+    the ones no pool contains: counting only the positives inside the largest
+    pool would make its recall 1 by construction and hide the ceiling.
+    """
     d, r, zi, zj, y = pool["d"], pool["r_ref"], pool["z_i"], pool["z_j"], pool["y"]
-    if mask is not None:
+    bonds_per_graph = pool["bonds_per_graph"]
+    if graph_keep is not None:
+        mask = graph_keep[pool["gid"]]
         d, r, zi, zj, y = d[mask], r[mask], zi[mask], zj[mask], y[mask]
-    total_pos = int(y.sum())
+        bonds_per_graph = bonds_per_graph[graph_keep]
+    total_pos = int(bonds_per_graph.sum())
     rows = []
     for pm in multipliers:
         sel = d <= pm * r
@@ -189,7 +199,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             mask = keep[pool["gid"]]
             if int(mask.sum()) == 0:
                 continue
-            srows, spair = summarize(pool, args.pool_multipliers, k_grid, mask)
+            srows, spair = summarize(pool, args.pool_multipliers, k_grid, keep)
             for r in srows:
                 r["suite"] = s
             suite_rows.extend(srows)

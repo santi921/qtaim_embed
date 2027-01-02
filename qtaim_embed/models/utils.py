@@ -432,7 +432,8 @@ def convert_model_to_dense(model):
     if act is not None and not isinstance(act, str):
         kwargs["activation"] = type(act).__name__
     kwargs["conv_fn"] = "ResidualBlockDense"
-    kwargs["compiled"] = False
+    if "compiled" in sig:  # GCNGraphPredClassifier has no compiled option
+        kwargs["compiled"] = False
     dense = type(model)(**kwargs)
     keep = {k: v for k, v in model.state_dict().items() if not k.startswith("conv_layers.")}
     missing, unexpected = dense.load_state_dict(keep, strict=False)
@@ -472,7 +473,11 @@ class LinearWarmup(pl.Callback):
         n_batches = trainer.num_training_batches
         if not math.isfinite(n_batches):
             raise ValueError("LinearWarmup needs a sized train dataloader (num_training_batches is inf)")
-        self._total_steps = int(round(self.warmup_epochs * n_batches))
+        # the ramp is indexed by trainer.global_step, which counts optimizer
+        # steps: one per accumulate_grad_batches batches, and one for the last,
+        # partial group of an epoch
+        accum = max(1, int(getattr(trainer, "accumulate_grad_batches", 1) or 1))
+        self._total_steps = int(round(self.warmup_epochs * math.ceil(n_batches / accum)))
 
     def state_dict(self):
         return {"base_lrs": self._base_lrs, "total_steps": self._total_steps}

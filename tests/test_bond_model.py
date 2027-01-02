@@ -8,7 +8,7 @@ import pytorch_lightning as pl
 import torch
 from torch_geometric.data import Batch
 
-from qtaim_embed.core.datamodule import LMDBBondDataModule
+from qtaim_embed.core.datamodule import LMDBBondDataModule, LMDBLinkDataModule
 from qtaim_embed.core.dataset import LMDBMoleculeDataset
 from qtaim_embed.data.bonds import bond_pairs_from_heterograph, candidate_labels
 from qtaim_embed.data.lmdb import TransformMol
@@ -160,6 +160,62 @@ def test_datamodule_batches_and_eval_script(tmp_path):
     eval_main(["--lmdb", str(DATA_DIR / "train"), "--out_dir", str(tmp_path / "bl"), "--pool_multipliers", "2.0", "3.0", "--k_step", "0.05"])
     assert (tmp_path / "bl" / "README.md").exists()
     assert (tmp_path / "bl" / "pool_summary.csv").exists()
+
+
+def test_candidate_recall_counts_bond_paths_outside_every_pool():
+    """Recall over the positives inside the largest pool is 1 by construction."""
+    from qtaim_embed.scripts.eval.eval_bond_baselines import summarize
+
+    # graph 0: 3 bond paths, 2 of them candidates; graph 1: 1 bond path, a candidate
+    pool = {
+        "d": torch.tensor([1.0, 1.1, 2.5, 1.0, 2.6]),
+        "r_ref": torch.ones(5),
+        "z_i": torch.full((5,), 6), "z_j": torch.full((5,), 1),
+        "y": torch.tensor([1.0, 1.0, 0.0, 1.0, 0.0]),
+        "gid": torch.tensor([0, 0, 0, 1, 1]),
+        "bonds_per_graph": torch.tensor([3, 1]),
+        "n_bonds": 4, "n_atoms": 6, "n_graphs": 2, "names": ["a", "b"],
+    }
+    k_grid = torch.arange(0.8, 2.0, 0.1)
+    rows, _ = summarize(pool, [2.0, 3.0], k_grid)
+    assert [r["candidate_recall"] for r in rows] == pytest.approx([0.75, 0.75])
+    only_first, _ = summarize(pool, [3.0], k_grid, torch.tensor([True, False]))
+    assert only_first[0]["candidate_recall"] == pytest.approx(2 / 3)
+    assert only_first[0]["candidates"] == 3
+
+
+def test_binned_total_reads_the_all_reduced_counts():
+    """The epoch-end early return must be the same on every rank, so it reads compute()."""
+    m = BinnedBinaryStats(n_bins=11)
+    m.update(torch.tensor([0.9, 0.2, 0.7]), torch.tensor([1.0, 0.0, 0.0]))
+    calls = []
+    original = m.compute
+    m.compute = lambda: (calls.append(1), original())[1]
+    assert m.total() == 3 and calls
+    assert "n" not in m.at(0.5)
+
+
+def test_edge_dropout_is_train_only_for_links_and_rejected_for_bonds():
+    """Dropped bond nodes are the bond classifier's labels; val/test score the stored graphs."""
+    cfg = _small_config()
+    cfg["dataset"]["edge_dropout"] = 0.2
+    with pytest.raises(ValueError, match="edge_dropout"):
+        LMDBBondDataModule(cfg)
+    link = LMDBLinkDataModule(cfg)
+    link.setup("fit")
+    assert link.train_dataloader().transforms is not None
+    assert link.val_dataloader().transforms is None
+    link.setup("test")
+    assert link.test_dataloader().transforms is None
+
+
+def test_train_script_leaves_the_wandb_run_to_the_logger():
+    """A bare wandb.init in main() starts one run per DDP rank; WandbLogger is rank-0 only."""
+    import qtaim_embed.scripts.train.train_qtaim_bond as script
+
+    text = open(script.__file__).read()
+    assert "wandb.init(" not in text
+    assert "WandbLogger(" in text and "log_hyperparams(" in text
 
 
 def test_pair_use_ratio_toggles_the_d_over_rcov_input():

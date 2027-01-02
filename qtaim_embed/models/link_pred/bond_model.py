@@ -19,13 +19,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.data import HeteroData
-from torchmetrics import MeanMetric, Metric
+from torchmetrics import Metric
 from torchmetrics.classification import BinaryAUROC, BinaryAveragePrecision
 
 from qtaim_embed.data.bonds import bond_pairs_from_heterograph, candidate_labels
 from qtaim_embed.models.encoders import attach_encoder, check_encoder_hparams
 from qtaim_embed.models.encoders.neighbors import RCOV, candidate_pairs
 from qtaim_embed.models.link_pred.baselines import scores_from_counts
+from qtaim_embed.models.metrics import EpochLoss
 from qtaim_embed.models.optim import build_adam
 from qtaim_embed.models.link_pred.pair_head import SymmetricPairHead
 
@@ -59,17 +60,23 @@ class BinnedBinaryStats(Metric):
     def compute(self) -> Dict[str, torch.Tensor]:
         out = scores_from_counts(self.tp, self.fp, self.tn, self.fn)
         out["thresholds"] = self.thresholds
+        out["n"] = self.tp + self.fp + self.tn + self.fn
         return out
 
     def total(self) -> int:
-        """Number of scored pairs (threshold 0 classifies every pair positive)."""
-        return int(self.tp[0] + self.fp[0] + self.tn[0] + self.fn[0])
+        """Number of scored pairs over all ranks.
+
+        Reads compute(), not this rank's own counts, so under DDP it is the
+        all-reduced total and, like at() and best_threshold(), a collective
+        that every rank has to call.
+        """
+        return int(self.compute()["n"][0])
 
     def at(self, threshold: float) -> Dict[str, float]:
         """Metrics at the grid threshold nearest to `threshold`."""
         out = self.compute()
         idx = int(torch.argmin((out["thresholds"] - float(threshold)).abs()))
-        return {k: float(v[idx]) for k, v in out.items() if k != "thresholds"}
+        return {k: float(v[idx]) for k, v in out.items() if k not in ("thresholds", "n")}
 
     def best_threshold(self) -> float:
         """Grid threshold maximising macro-F1."""
@@ -182,7 +189,7 @@ class GCNBondPred(pl.LightningModule):
         # all-gather, is what deadlocked the GCN models on 2026-09-09). This is
         # all-reduced in _epoch_end instead and overrides the same key.
         self.loss_metrics = nn.ModuleDict(
-            {f"m_{m}": MeanMetric() for m in ("train", "val", "test")}
+            {f"m_{m}": EpochLoss() for m in ("train", "val", "test")}
         )
 
     # ------------------------------------------------------------------ model
@@ -268,11 +275,15 @@ class GCNBondPred(pl.LightningModule):
         return self.shared_step(batch, "test")
 
     def _epoch_end(self, mode: str) -> None:
-        # before the early return below: compute() is a collective and every
-        # rank has to reach it
-        epoch_loss = self.loss_metrics[f"m_{mode}"].compute()
+        # every compute() here is a collective, so each rank has to reach the
+        # same ones. The early return is therefore decided on the all-reduced
+        # pair count (binned.total()), never on this rank's own state: a rank
+        # with an empty shard would return alone and leave the others waiting
+        epoch_loss, weight = self.loss_metrics[f"m_{mode}"].compute()
         self.loss_metrics[f"m_{mode}"].reset()
-        if torch.isfinite(epoch_loss):
+        # weight > 0: the epoch saw data. A non-finite loss is logged as well, so
+        # a diverged epoch replaces the rank-local value instead of hiding behind it
+        if weight > 0:
             self.log(f"{mode}_loss", epoch_loss, prog_bar=True, sync_dist=False)
         m = self.metrics[f"m_{mode}"]
         binned = m["binned"]

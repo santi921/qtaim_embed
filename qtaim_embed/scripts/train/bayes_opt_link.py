@@ -14,7 +14,7 @@ from pytorch_lightning.callbacks import (
     EarlyStopping,
     ModelCheckpoint,
 )
-from qtaim_embed.utils.training import best_ckpt_path, build_trainer
+from qtaim_embed.utils.training import best_ckpt_path, build_trainer, forward_sweep_options
 
 from qtaim_embed.utils.data import get_default_link_level_config
 from qtaim_embed.core.datamodule import QTAIMLinkTaskDataModule, LMDBLinkDataModule
@@ -258,6 +258,8 @@ class TrainingObject:
 
             # make helper to convert from old config to new config
 
+            # optim.warmup_epochs, when the sweep sets it (see utils/training.py)
+            forward_sweep_options(init_config, config)
             model = self.make_model(config)
             # log dataset
             wandb.log({"dataset": self.dataset_loc})

@@ -7,12 +7,10 @@ import pytest
 import torch
 
 from qtaim_embed.core.dataset import LMDBMoleculeDataset
-from qtaim_embed.core.datamodule import LMDBDataModule
+from qtaim_embed.core.datamodule import LMDBDataModule, size_cache_path
 from qtaim_embed.data.bucketing import BucketBatchSampler, graph_sizes, shape_class
 from qtaim_embed.data.lmdb import TransformMol
 from qtaim_embed.models.layers_dense import to_dense_hetero
-
-LMDB = "tests/data/lmdb"
 
 
 def _sizes(n=2000, seed=0):
@@ -120,16 +118,56 @@ class TestBucketBatchSampler:
         s = BucketBatchSampler(atoms, bonds, batch_size=50, drop_last=True, min_class_fraction=0.0)
         assert all(len(b) == 50 for b in iter(s)) and len(list(iter(s))) == len(s)
 
+    def test_drop_last_never_starves_a_class(self):
+        """A class under one batch would yield nothing in any epoch (its graphs untrained)."""
+        rng = np.random.default_rng(0)
+        atoms = np.clip(rng.normal(60, 25, 5000).round(), 2, None).astype(int)
+        bonds = np.clip(atoms + rng.normal(4, 6, 5000).round(), 1, None).astype(int)
+        for bs in (64, 256):
+            s = BucketBatchSampler(atoms, bonds, batch_size=bs, grid=16, drop_last=True)
+            assert all(len(idx) >= bs for _, idx in s.classes)
+            seen = np.zeros(len(atoms), dtype=bool)
+            for _ in range(40):
+                for batch in s:
+                    seen[batch] = True
+            assert seen.all()
+            assert s.dropped_per_epoch() == len(atoms) - len(s) * bs
+        # without drop_last the half-batch threshold still applies and nothing is dropped
+        keep = BucketBatchSampler(atoms, bonds, batch_size=256, grid=16)
+        assert keep.dropped_per_epoch() == 0
+        assert any(len(idx) < 256 for _, idx in keep.classes)
 
-def test_graph_sizes_cache_write_is_atomic(tmp_path):
-    ds = LMDBMoleculeDataset(config={"src": f"{LMDB}/train"}, transform=partial(TransformMol, dtype="float32"))
+
+def test_size_cache_is_keyed_on_the_lmdb_path(tmp_path):
+    """Splits that share a parent directory name must not share one size cache."""
+    for split in ("train", "val"):
+        (tmp_path / split / "merged").mkdir(parents=True)
+        (tmp_path / split / "merged" / "merged.lmdb").touch()
+    (tmp_path / "flat").mkdir()
+    for name in ("a.lmdb", "b.lmdb"):
+        (tmp_path / "flat" / name).touch()
+    shared = str(tmp_path / "cache")
+    train = size_cache_path(str(tmp_path / "train" / "merged" / "merged.lmdb"), shared)
+    val = size_cache_path(str(tmp_path / "val" / "merged" / "merged.lmdb"), shared)
+    assert train != val and train.parent == val.parent == tmp_path / "cache"
+    # single-file LMDBs in one directory, cached next to the files
+    a = size_cache_path(str(tmp_path / "flat" / "a.lmdb"))
+    b = size_cache_path(str(tmp_path / "flat" / "b.lmdb"))
+    assert a != b and a.parent == b.parent == tmp_path / "flat"
+    # stable across calls, and a subset never reuses the full LMDB's sizes
+    assert train == size_cache_path(str(tmp_path / "train" / "merged" / "merged.lmdb"), shared)
+    assert train != size_cache_path(str(tmp_path / "train" / "merged" / "merged.lmdb"), shared, 0.1, 0)
+
+
+def test_graph_sizes_cache_write_is_atomic(tmp_path, lmdb_graph_dir):
+    ds = LMDBMoleculeDataset(config={"src": f"{lmdb_graph_dir}/train"}, transform=partial(TransformMol, dtype="float32"))
     cache = tmp_path / "sizes.npz"
     graph_sizes(ds, cache_path=str(cache))
     assert cache.exists() and not list(tmp_path.glob("*.tmp.*"))
 
 
-def test_graph_sizes_matches_dataset_and_caches(tmp_path):
-    ds = LMDBMoleculeDataset(config={"src": f"{LMDB}/train/molecule.lmdb"},
+def test_graph_sizes_matches_dataset_and_caches(tmp_path, lmdb_graph_dir):
+    ds = LMDBMoleculeDataset(config={"src": f"{lmdb_graph_dir}/train/molecule.lmdb"},
                              transform=partial(TransformMol, dtype="float32"))
     cache = tmp_path / "sizes.npz"
     atoms, bonds = graph_sizes(ds, cache_path=str(cache), num_workers=0, batch_size=7)
@@ -140,9 +178,9 @@ def test_graph_sizes_matches_dataset_and_caches(tmp_path):
     assert np.array_equal(atoms, atoms2)
 
 
-def test_lmdb_datamodule_bucketing_yields_static_dense_shapes(tmp_path):
+def test_lmdb_datamodule_bucketing_yields_static_dense_shapes(tmp_path, lmdb_graph_dir):
     cfg = {
-        "dataset": {"train_lmdb": f"{LMDB}/train", "val_lmdb": f"{LMDB}/val", "bucketing": True,
+        "dataset": {"train_lmdb": f"{lmdb_graph_dir}/train", "val_lmdb": f"{lmdb_graph_dir}/val", "bucketing": True,
                     "bucket_grid": 8, "bucket_cache_dir": str(tmp_path), "seed": 3},
         "model": {"dense_grid": 8},
         "optim": {"train_batch_size": 8, "num_workers": 0, "pin_memory": False, "persistent_workers": False},

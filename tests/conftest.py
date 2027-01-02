@@ -148,6 +148,48 @@ def single_gpu_config():
     }
 
 
+def _write_lmdb_splits(dm, root):
+    from qtaim_embed.data.lmdb import construct_lmdb_and_save_dataset
+
+    for split in ("train", "val", "test"):
+        construct_lmdb_and_save_dataset(getattr(dm, f"{split}_dataset"), f"{root}/{split}/")
+    return root
+
+
+@pytest.fixture(scope="session")
+def lmdb_graph_dir(tmp_path_factory):
+    """Graph-level LMDB splits (<dir>/{train,val,test}/molecule.lmdb), built once per session.
+
+    Built from the tracked tests/data pickle with the current grapher, so tests
+    that need an LMDB do not depend on ignored directories left on one machine
+    or on another test having run first.
+    """
+    from qtaim_embed.core.datamodule import QTAIMGraphTaskDataModule
+    from qtaim_embed.utils.data import get_default_graph_level_config
+
+    config = get_default_graph_level_config()
+    config["dataset"]["target_list"] = ["extra_feat_global_E1_CAM", "extra_feat_global_E2_CAM"]
+    config["dataset"]["extra_keys"] = {
+        "atom": ["extra_feat_atom_esp_total"],
+        "bond": ["extra_feat_bond_esp_total", "bond_length"],
+        "global": ["extra_feat_global_E1_CAM", "extra_feat_global_E2_CAM"],
+    }
+    dm = QTAIMGraphTaskDataModule(config=config)
+    dm.setup("fit")
+    return _write_lmdb_splits(dm, tmp_path_factory.mktemp("lmdb_graph"))
+
+
+@pytest.fixture(scope="session")
+def lmdb_node_dir(tmp_path_factory):
+    """Node-level LMDB splits (<dir>/{train,val,test}/molecule.lmdb), built once per session."""
+    from qtaim_embed.core.datamodule import QTAIMNodeTaskDataModule
+    from qtaim_embed.utils.data import get_default_node_level_config
+
+    dm = QTAIMNodeTaskDataModule(config=get_default_node_level_config())
+    dm.setup("fit")
+    return _write_lmdb_splits(dm, tmp_path_factory.mktemp("lmdb_node"))
+
+
 @pytest.fixture(autouse=True)
 def _reset_lmdb_env_cache():
     # LMDBBaseDataset shares a process-global env cache. Without resetting it,

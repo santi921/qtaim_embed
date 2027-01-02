@@ -7,7 +7,6 @@ logger = logging.getLogger(__name__)
 import torch.nn as nn
 from torch.optim import lr_scheduler
 import pytorch_lightning as pl
-from torchmetrics import MeanMetric
 
 from torch_geometric.nn import SAGEConv, GATConv
 from torch_geometric.data import Data
@@ -32,6 +31,7 @@ from qtaim_embed.models.link_pred.losses import (
     F1Metric,
     AccuracyMetric,
 )
+from qtaim_embed.models.metrics import EpochLoss
 from qtaim_embed.models.optim import build_adam
 
 
@@ -283,7 +283,7 @@ class GCNLinkPred(pl.LightningModule):
         # 2026-09-09). This is all-reduced in the epoch-end hooks instead and
         # overrides the same key.
         self.loss_metrics = nn.ModuleDict(
-            {f"m_{m}": MeanMetric() for m in ("train", "val", "test")}
+            {f"m_{m}": EpochLoss() for m in ("train", "val", "test")}
         )
 
         self.loss = self.loss_function()
@@ -545,9 +545,11 @@ class GCNLinkPred(pl.LightningModule):
         Overrides the rank-local per-step `{mode}_loss`. compute() is a
         collective, so every rank must reach it.
         """
-        loss = self.loss_metrics[f"m_{mode}"].compute()
+        loss, weight = self.loss_metrics[f"m_{mode}"].compute()
         self.loss_metrics[f"m_{mode}"].reset()
-        if torch.isfinite(loss):
+        # weight > 0: the epoch saw data. A non-finite loss is logged as well, so
+        # a diverged epoch replaces the rank-local value instead of hiding behind it
+        if weight > 0:
             self.log(f"{mode}_loss", loss, prog_bar=True, sync_dist=False)
 
     def compute_metrics(self, mode):

@@ -74,7 +74,9 @@ def test_build_adam_disables_fused_when_clipping():
     m = _Module(clip=5.0)
     assert trainer_clips_gradients(m)
     opt = build_adam(m, m.parameters(), lr=1e-3)
-    assert opt.param_groups[0].get("fused") in (False, None)
+    # left unset, not False: an explicit fused=False also turns off the foreach
+    # implementation torch would pick for CUDA parameters
+    assert opt.defaults["fused"] is None and opt.defaults["foreach"] is None
     m2 = _Module(clip=0.0)
     assert not trainer_clips_gradients(m2)
     opt2 = build_adam(m2, m2.parameters(), lr=1e-3)

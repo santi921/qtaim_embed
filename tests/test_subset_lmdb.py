@@ -5,8 +5,14 @@ import pytest
 from qtaim_embed.core.dataset import LMDBMoleculeDataset, SubsetLMDB
 from qtaim_embed.core.datamodule import LMDBDataModule
 
-TRAIN_LMDB = "./data/lmdb_node/train/molecule.lmdb"
-VAL_LMDB = "./data/lmdb_node/val/molecule.lmdb"
+TRAIN_LMDB = VAL_LMDB = TEST_LMDB = None
+
+
+@pytest.fixture(autouse=True)
+def _fixture_paths(lmdb_node_dir):
+    """Point the module paths at the session-built node LMDBs (see conftest)."""
+    global TRAIN_LMDB, VAL_LMDB, TEST_LMDB
+    TRAIN_LMDB, VAL_LMDB, TEST_LMDB = (f"{lmdb_node_dir}/{split}/molecule.lmdb" for split in ("train", "val", "test"))
 
 
 @pytest.fixture
@@ -94,7 +100,7 @@ class TestDataModuleSubset:
             "dataset": {
                 "train_lmdb": TRAIN_LMDB,
                 "val_lmdb": VAL_LMDB,
-                "test_lmdb": "./data/lmdb_node/test/molecule.lmdb",
+                "test_lmdb": TEST_LMDB,
                 "subset_frac": 0.2,
             },
             "optim": {
@@ -106,7 +112,7 @@ class TestDataModuleSubset:
         }
         dm = LMDBDataModule(config=config)
         dm.setup()
-        full_test = LMDBMoleculeDataset(config={"src": "./data/lmdb_node/test/molecule.lmdb"})
+        full_test = LMDBMoleculeDataset(config={"src": TEST_LMDB})
         assert len(dm.test_dataset) == len(full_test)
         assert not isinstance(dm.test_dataset, SubsetLMDB)
 

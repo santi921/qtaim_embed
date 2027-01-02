@@ -28,9 +28,9 @@ def _assert_same(direct, ref):
     assert direct.num_graphs == ref.num_graphs
 
 
-def test_matches_pyg_on_lmdb_fixture_with_pos_z():
+def test_matches_pyg_on_lmdb_fixture_with_pos_z(lmdb_graph_dir):
     ds = LMDBMoleculeDataset(
-        config={"src": "tests/data/lmdb/train/molecule.lmdb"},
+        config={"src": f"{lmdb_graph_dir}/train/molecule.lmdb"},
         transform=partial(TransformMol, dtype="float32"),
     )
     graphs = [ds[i] for i in range(min(len(ds), 12))]
@@ -51,9 +51,9 @@ def test_matches_pyg_on_synthetic_graphs_with_labels_and_empty_edges():
     _assert_same(collate_hetero_direct(graphs), Batch.from_data_list(graphs))
 
 
-def test_dataloader_lmdb_uses_direct_collate_and_returns_labels():
+def test_dataloader_lmdb_uses_direct_collate_and_returns_labels(lmdb_node_dir):
     ds = LMDBMoleculeDataset(
-        config={"src": "tests/data/lmdb_node/train/molecule.lmdb"},
+        config={"src": f"{lmdb_node_dir}/train/molecule.lmdb"},
         transform=partial(TransformMol, dtype="float32"),
     )
     loader = DataLoaderLMDB(dataset=ds, batch_size=4, shuffle=False, num_workers=0)

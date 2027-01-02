@@ -9,6 +9,7 @@ iterative link-node prediction pipeline.
 import numpy as np
 import torch
 from typing import List, Dict, Tuple, Optional, Union
+from ase.data import atomic_numbers
 from scipy.spatial.distance import cdist
 from torch_geometric.data import HeteroData
 
@@ -168,6 +169,10 @@ class GeometryToGraph:
 
         atom_feats = np.concatenate(features, axis=1)
         graph["atom"].feat = torch.tensor(atom_feats, dtype=torch.float32)
+        # geometry for the 3D encoders, laid out as the grapher does: float32
+        # [N, 3] in Angstrom and int64 atomic numbers (0 for an unknown symbol)
+        graph["atom"].pos = torch.tensor(np.asarray(coords), dtype=torch.float32)
+        graph["atom"].z = torch.tensor([atomic_numbers.get(e, 0) for e in elements], dtype=torch.long)
 
     def _add_bond_features(
         self,
@@ -381,6 +386,10 @@ def update_graph_topology(
     # Copy atom and global features from old graph
     new_graph["atom"].feat = old_graph["atom"].feat.clone()
     new_graph["global"].feat = old_graph["global"].feat.clone()
+    # the 3D encoders read atom.pos / atom.z, which a new topology leaves unchanged
+    for key in ("pos", "z"):
+        if key in old_graph["atom"]:
+            new_graph["atom"][key] = old_graph["atom"][key].clone()
 
     # Initialize bond features to zero (topology changed; values recomputed by node model)
     old_bond_feat_dim = old_graph["bond"].feat.shape[1]
